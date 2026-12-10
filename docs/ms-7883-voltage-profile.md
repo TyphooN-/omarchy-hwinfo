@@ -28,6 +28,8 @@ The multiplier is the HWiNFO slope divided by the Linux slope, **not** the HWiNF
 
 On the synthetic baseline, Linux `in0_input` was 1,200 mV and HWiNFO showed 2.400 V as VCCIN. HWiNFO's Vcore was a different channel, `in10_input`. The collector keeps the Linux input in `rawMv`, the multiplier in `scale`, and the result in `value` (volts). Unreadable inputs are null, not zero.
 
+The two profiled DRAM rails appear under **Memory / DIMMs**. Their labels describe shared channel pairs, not measurements of individual modules. `VTT` stays on the motherboard because this profile does not identify which circuit it supplies.
+
 ## Limits
 
-These are software-profile estimates, not verified physical wire labels, calibrated rail measurements, or CPU VID. `VIN7` is left as HWiNFO's generic label. The estimates do not imply current or wattage on any rail: package watts remain an independent RAPL reading and need a readable powercap source. No host sensor passthrough, physical multimeter calibration, or native Windows comparison was performed.
+These are software-profile estimates, not verified physical wire labels, calibrated rail measurements, or CPU VID. `VIN7` is left as HWiNFO's generic label. The estimates do not imply current or wattage on any rail. [Package watts](cpu-package-power.md) are independent: the collector uses a readable powercap source directly, or a fresh sampler reading for a protected package counter. No host sensor passthrough, physical multimeter calibration, or native Windows comparison was performed.

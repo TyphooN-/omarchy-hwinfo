@@ -40,6 +40,12 @@ class SysfsTest(unittest.TestCase):
         self.link("class/hwmon/hwmon4", chip)
         return chip
 
+    def cpu_topology(self, *packages):
+        root = "devices/system/cpu"
+        self.put(root, present="0" if len(packages) == 1 else f"0-{len(packages) - 1}")
+        for index, package in enumerate(packages):
+            self.put(f"{root}/cpu{index}/topology", physical_package_id=package)
+
     def cli(self, *args):
         return subprocess.run(
             [sys.executable, "-IB", str(ROOT / "collector.py"), "--sysfs", str(self.sysfs), *args],
@@ -105,14 +111,82 @@ class SysfsTest(unittest.TestCase):
         ]
         chip = self.ms7883(**{f"in{i}_input": row[1] for i, row in enumerate(expected)})
         self.link("class/hwmon/hwmon9", chip)  # same canonical device is not ambiguity
-        board, = self.snapshot()["groups"]
-        self.assertEqual(len(board["sensors"]), len(expected))
-        for i, row in enumerate(board["sensors"]):
+        groups = self.snapshot()["groups"]
+        self.assertEqual([g["kind"] for g in groups], ["memory", "board"])
+        rows = [(g["kind"], row) for g in groups for row in g["sensors"]]
+        self.assertCountEqual([row["source"] for _, row in rows],
+                              [f"nct6792/in{i}_input" for i in range(len(expected))])
+        by_source = {row["source"]: (kind, row) for kind, row in rows}
+        for i, reading in enumerate(expected):
             with self.subTest(channel=i):
-                self.assertEqual(row["id"], f"in{i}_input")
-                self.assertEqual(row["source"], f"nct6792/in{i}_input")
+                kind, row = by_source[f"nct6792/in{i}_input"]
+                self.assertEqual(kind, "memory" if i in (12, 13) else "board")
+                if kind == "board":
+                    self.assertEqual(row["id"], f"in{i}_input")
                 self.assertEqual((row["kind"], row["method"]), ("voltage", "hwinfo_profile"))
-                self.assertEqual((row["label"], row["rawMv"], row["scale"], row["value"]), expected[i])
+                self.assertEqual((row["label"], row["rawMv"], row["scale"], row["value"]), reading)
+
+    def test_profiled_dram_rails_do_not_require_a_known_cpu_socket_or_a_numeric_read(self):
+        self.cpu_topology(0, 1)
+        chip = self.ms7883(in9_input=712, in12_input="unavailable", in13_input=0)
+        groups = {g["kind"]: g for g in self.snapshot()["groups"]}
+        self.assertIn("memory", groups)
+        memory = groups["memory"]
+        self.assertEqual(memory["label"], "Memory / DIMMs")
+        self.assertEqual([(r["label"], r["value"], r["rawMv"], r["scale"], r["status"]) for r in memory["sensors"]], [
+            ("DRAM CH_C/D", None, None, 2, "unavailable"), ("DRAM CH_A/B", 0.0, 0, 2, ""),
+        ])
+        self.assertEqual([r["label"] for r in groups["board"]["sensors"]], ["VTT"])
+        (chip / "in12_input").write_text("688\n")
+        recovered = next(g for g in self.snapshot()["groups"] if g["kind"] == "memory")
+        self.assertEqual(recovered["id"], memory["id"])
+        self.assertEqual([r["id"] for r in recovered["sensors"]], [r["id"] for r in memory["sensors"]])
+        self.assertEqual(recovered["sensors"][0]["value"], 1.376)
+
+    def test_board_memory_labels_route_without_guessing_unmapped_inputs_or_gpu_memory(self):
+        self.put("class/hwmon/hwmon1", name="nct6793", in0_input=1200, in0_label="dRaM VDD",
+                 in1_input=700, in1_label="VTT", in2_input=1200, in2_label="DRAMATIC rail",
+                 in12_input=688, temp1_input=42000, temp1_label="DIMM_A1",
+                 power1_input=3_000_000, power1_cap=5_000_000, power1_label="DDR5 power")
+        self.put("class/hwmon/hwmon2", name="nct6791", in0_input=2500, in0_label="DDR5 VPP")
+        self.put("class/hwmon/hwmon3", name="amdgpu", temp3_input=50000, in4_label="DRAM VDD", in4_input=900)
+
+        kinds = {kind: [] for kind in ("memory", "gpu", "board")}
+        for group in self.snapshot()["groups"]:
+            kinds[group["kind"]].extend(group["sensors"])
+        memory, gpu, board = (kinds[kind] for kind in ("memory", "gpu", "board"))
+        self.assertCountEqual([(r["label"], r["kind"], r["value"], r["method"], r["source"]) for r in memory], [
+            ("dRaM VDD", "voltage", 1.2, "reading", "nct6793/in0_input"),
+            ("DDR5 VPP", "voltage", 2.5, "reading", "nct6791/in0_input"),
+            ("DIMM_A1", "temperature", 42.0, "reading", "nct6793/temp1_input"),
+            ("DDR5 power", "power", 3.0, "reading", "nct6793/power1_input"),
+            ("DDR5 power limit", "limit", 5.0, "limit", "nct6793/power1_cap"),
+        ])
+        self.assertEqual(len({r["id"] for r in memory}), len(memory))
+        self.assertCountEqual([r["label"] for r in board], ["VTT", "DRAMATIC rail", "in12"])
+        self.assertCountEqual([r["label"] for r in gpu], ["GPU memory temperature", "DRAM VDD"])
+
+    def test_dimm_hwmon_temperatures_keep_device_identity_across_hwmon_renumbering(self):
+        devices = [("3-0050", "spd5118", 42000), ("3-0051", "spd5118", 38000), ("3-0018", "jc42", 31000)]
+        paths = []
+        for i, (address, chip, temp) in enumerate(devices):
+            path = self.put(f"devices/pci/i2c-3/{address}/hwmon/hwmon{i}", name=chip, temp1_input=temp)
+            self.link(f"class/hwmon/hwmon{i}", path)
+            paths.append(path)
+        self.link("class/hwmon/hwmon9", paths[0])  # neither duplicates nor becomes a slot number
+        groups = self.snapshot()["groups"]
+        self.assertEqual([(g["kind"], g["label"]) for g in groups], [("memory", "Memory / DIMMs")])
+        memory, = groups
+        self.assertCountEqual([(r["label"], r["kind"], r["value"], r["source"]) for r in memory["sensors"]], [
+            (f"DIMM temp ({address})", "temperature", temp / 1000, f"{chip}/{address}/temp1_input")
+            for address, chip, temp in devices
+        ])
+        self.assertEqual(len({r["id"] for r in memory["sensors"]}), len(devices))
+        for i, path in enumerate(paths):
+            (self.sysfs / f"class/hwmon/hwmon{i}").unlink()
+            new_name = f"hwmon{i + 20}"
+            self.link(f"class/hwmon/{new_name}", path.rename(path.with_name(new_name)))
+        self.assertEqual(self.snapshot()["groups"], [memory])
 
     def test_ms7883_places_only_profiled_cpu_rails_beside_package_power(self):
         self.ms7883(in0_input=1216, in3_input=3264, in5_input=968, in6_input=704,
@@ -137,6 +211,72 @@ class SysfsTest(unittest.TestCase):
         package1, package2, board = self.snapshot()["groups"]
         self.assertEqual([r["kind"] for g in (package1, package2) for r in g["sensors"]], ["power", "power"])
         self.assertEqual(board["sensors"][0]["label"], "VCCIN")
+
+    def test_one_cpu_device_contains_power_limits_profile_rails_and_core_temperatures(self):
+        self.cpu_topology(3, 3)
+        self.ms7883(in0_input=1216, in3_input=3264, in10_input=984)
+        self.put("class/powercap/intel-rapl:0", name="package-3", power_uw=29_000_000,
+                 constraint_0_name="long_term", constraint_0_power_limit_uw=150_000_000)
+        self.put("class/hwmon/hwmon8", name="coretemp", temp1_label="Package id 0", temp1_input=34000,
+                 temp2_label="Core 0", temp2_input=27000)
+        self.put("class/hwmon/hwmon9", name="amdgpu", temp1_input=39000)
+
+        groups = self.snapshot()["groups"]
+        self.assertEqual([g["kind"] for g in groups], ["cpu", "gpu", "board"])
+        cpu, gpu, board = groups
+        self.assertEqual((cpu["kind"], cpu["id"], cpu["label"]), ("cpu", "cpu:package:3", "CPU package 3"))
+        self.assertEqual([(r["label"], r["kind"], r["value"], r["source"]) for r in cpu["sensors"]], [
+            ("Package power", "power", 29.0, "powercap/power_uw"),
+            ("VCCIN", "voltage", 2.432, "nct6792/in0_input"),
+            ("Vcore", "voltage", 0.984, "nct6792/in10_input"),
+            ("Package long_term limit", "limit", 150.0, "powercap/constraint_0_power_limit_uw"),
+            ("Package id 0", "temperature", 34.0, "coretemp/temp1_input"),
+            ("Core 0", "temperature", 27.0, "coretemp/temp2_input"),
+        ])
+        self.assertEqual(([g["kind"] for g in (gpu, board)], [r["label"] for r in board["sensors"]]),
+                         (["gpu", "board"], ["+3.3V (3VCC)"]))
+
+    def test_single_cpu_group_survives_missing_package_power(self):
+        self.cpu_topology(0)
+        self.ms7883(in0_input=1216)
+        self.put("class/hwmon/hwmon8", name="coretemp", temp2_label="Core 0", temp2_input=27000)
+        rapl = self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=29_000_000)
+        before = self.snapshot()["groups"]
+        (rapl / "name").unlink()
+        after = self.snapshot()["groups"]
+        self.assertEqual([len(before), len(after)], [1, 1])
+        before, after = before[0], after[0]
+        self.assertEqual(before["id"], after["id"])
+        self.assertEqual([r for r in before["sensors"] if r["kind"] != "power"], after["sensors"])
+        self.assertEqual([r["label"] for r in after["sensors"]], ["VCCIN", "Core 0"])
+
+    def test_cpu_group_keeps_sensor_ids_distinct_across_hwmon_sources(self):
+        self.cpu_topology(0, 0)
+        for index, label in ((7, "Tctl"), (8, "Tdie")):
+            self.put(f"class/hwmon/hwmon{index}", name="k10temp", temp1_label=label, temp1_input=35000)
+        self.put("class/hwmon/hwmon9", name="sbrmi", power1_input=34000000)
+        groups = self.snapshot()["groups"]
+        self.assertEqual([g["kind"] for g in groups], ["cpu"])
+        cpu, = groups
+        rows = cpu["sensors"]
+        self.assertEqual({(r["label"], r["kind"]) for r in rows},
+                         {("power1", "power"), ("Tctl", "temperature"), ("Tdie", "temperature")})
+        self.assertEqual(len({r["id"] for r in rows}), 3)
+
+    def test_cpu_group_refuses_unknown_multiple_or_conflicting_packages(self):
+        self.cpu_topology(0, 1)
+        other = self.sysfs / "devices/system/cpu/cpu1/topology/physical_package_id"
+        rapl = self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=29000000)
+        self.put("class/hwmon/hwmon8", name="coretemp", temp1_label="Package id 0", temp1_input=35000)
+        for package in (1, -1, 5):
+            with self.subTest(package=package):
+                other.write_text(str(package))
+                if package == 5:
+                    (self.sysfs / "devices/system/cpu/cpu0/topology/physical_package_id").write_text("5")
+                groups = self.snapshot()["groups"]
+                self.assertEqual([(g["kind"], [r["kind"] for r in g["sensors"]]) for g in groups],
+                                 [("cpu_power", ["power"]), ("cpu", ["temperature"])])
+        self.assertEqual((rapl / "name").read_text().strip(), "package-0")
 
     def test_ms7883_refuses_revision_chip_driver_and_ambiguous_instance_mismatches(self):
         chip = self.ms7883(in0_input=1216)
@@ -270,6 +410,107 @@ class SysfsTest(unittest.TestCase):
         with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p == zone / "energy_uj" else read_int(p)):
             group, = Collector(self.sysfs).snapshot()["groups"]
         self.assertEqual([(r["value"], r["status"]) for r in group["sensors"]], [(None, "denied"), (95.0, "")])
+
+    def rapl_zone(self, zone, name, **files):
+        path = self.put(f"devices/virtual/powercap/{zone.split(':')[0]}/{zone}", name=name,
+                        energy_uj=10_000_000, max_energy_range_uj=1_000_000_000, **files)
+        self.link(f"class/powercap/{zone}", path)
+        return path
+
+    def rapl_fixture(self):
+        from collector import Collector
+
+        directory = self.put("run/omarchy-hwinfo")
+        collector = Collector(self.sysfs)
+        collector.rapl_cache = directory / "power.json"
+        collector.boot_ms = lambda: 80_000
+        return collector
+
+    def test_rapl_service_matches_exact_package_zone_and_keeps_core_denied(self):
+        from collector import read_int
+
+        self.rapl_zone("intel-rapl:0", "package-0")
+        self.rapl_zone("intel-rapl-mmio:0", "package-0")
+        self.rapl_zone("intel-rapl:a", "package-1-die-2")
+        self.rapl_zone("intel-rapl:0:0", "core")
+        collector = self.rapl_fixture()
+        collector.rapl_cache.write_text(json.dumps({"version": 1, "sampled_ms": 78_000, "zones": [
+            {"zone": "intel-rapl:0", "name": "package-0", "watts": 28},
+            {"zone": "intel-rapl-mmio:0", "name": "package-0", "watts": 30},
+            {"zone": "intel-rapl:a", "name": "package-1-die-2", "watts": 0},
+        ]}))
+        with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name == "energy_uj" else read_int(p)):
+            groups = collector.snapshot()["groups"]
+        rows = {r["id"]: (r["value"], r["method"], r["status"], r.get("sampleMs"))
+                for group in groups for r in group["sensors"]}
+        self.assertEqual(rows, {
+            "intel-rapl:0/energy_uj": (28, "rapl_service", "", 78_000),
+            "intel-rapl-mmio:0/energy_uj": (30, "rapl_service", "", 78_000),
+            "intel-rapl:a/energy_uj": (0, "rapl_service", "", 78_000),
+            "intel-rapl:0:0/energy_uj": (None, "counter", "denied", None),
+        })
+        self.assertIn("CPU package 1 · die 2", [group["label"] for group in groups])
+
+    def test_rapl_service_rejects_stale_future_wrong_or_untrusted_cache(self):
+        from collector import read_int
+
+        self.rapl_zone("intel-rapl:0", "package-0")
+        collector = self.rapl_fixture()
+        cache = collector.rapl_cache
+        good = {"zone": "intel-rapl:0", "name": "package-0", "watts": 28}
+        record = {"version": 1, "sampled_ms": 78_000, "zones": [good]}
+        with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name == "energy_uj" else read_int(p)):
+            def no_current():
+                row = collector.snapshot()["groups"][0]["sensors"][0]
+                self.assertEqual((row["value"], row["method"], row["status"]),
+                                 (None, "rapl_service", "sampler_unavailable"))
+                self.assertNotIn("sampleMs", row)
+
+            no_current()
+            for invalid in [
+                {**record, "sampled_ms": 71_999}, {**record, "sampled_ms": 80_001},
+                {**record, "version": True}, {**record, "zones": [good, good]},
+                {**record, "zones": [{**good, "name": "package-1"}]},
+                {**record, "zones": [{**good, "watts": True}]},
+                {**record, "zones": [{**good, "watts": 10001}]},
+            ]:
+                with self.subTest(cache=invalid):
+                    cache.write_text(json.dumps(invalid))
+                    no_current()
+            cache.write_text(json.dumps(record) + " " * 16_384)
+            no_current()
+            cache.write_text('{"version":1,' + json.dumps(record)[1:])
+            no_current()
+            cache.write_text(json.dumps(record))
+            cache.chmod(0o666)
+            no_current()
+            cache.chmod(0o644)
+            target = cache.with_name("other.json")
+            cache.rename(target)
+            cache.symlink_to(target)
+            no_current()
+
+    def test_rapl_direct_paths_win_and_denied_instantaneous_can_use_service(self):
+        from collector import read_int
+
+        zone = self.rapl_zone("amd-rapl:1", "package-1", power_uw=31_000_000)
+        collector = self.rapl_fixture()
+        collector.rapl_cache.write_text(json.dumps({"version": 1, "sampled_ms": 78_000, "zones": [
+            {"zone": "amd-rapl:1", "name": "package-1", "watts": 29},
+        ]}))
+
+        def row():
+            group, = collector.snapshot()["groups"]
+            power, = group["sensors"]
+            return power["value"], power["method"], power["status"]
+
+        self.assertEqual(row(), (31.0, "reading", ""))
+        with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name == "power_uw" else read_int(p)):
+            self.assertEqual(row(), (None, "counter", "warming"))
+        with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name in {"energy_uj", "power_uw"} else read_int(p)):
+            self.assertEqual(row(), (29, "rapl_service", ""))
+        (zone / "power_uw").unlink()
+        self.assertEqual(row(), (None, "counter", "warming"))
 
     def test_battery_prefers_direct_power_and_never_uses_advertised_ratings(self):
         self.put("class/power_supply/BAT0", type="Battery", status="Discharging", voltage_now=12_000_000,

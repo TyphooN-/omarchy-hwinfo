@@ -31,7 +31,7 @@ Ui.KeyboardPanel {
 
   padding: Commons.Style.space(14)
   contentWidth: fittedContentWidth(Commons.Style.space(678))
-  contentHeight: fittedContentHeight(Commons.Style.space(602))
+  contentHeight: fittedContentHeight(loadedContentHeight)
   focusTarget: loadedContent
 
   function updateTable() {
@@ -135,6 +135,8 @@ Ui.KeyboardPanel {
   content: Ui.PanelKeyCatcher {
     id: pane
     anchors.fill: parent
+    implicitHeight: layout.implicitHeight
+
     function scrollToStart() {
       list.currentIndex = -1
       list.positionViewAtBeginning()
@@ -188,6 +190,7 @@ Ui.KeyboardPanel {
     }
 
     ColumnLayout {
+      id: layout
       anchors.fill: parent
       spacing: Commons.Style.space(8)
 
@@ -287,6 +290,10 @@ Ui.KeyboardPanel {
       Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
+        // Rows all have the same height. Size to their full count rather than
+        // the ListView's current viewport so only overflow needs scrolling.
+        Layout.preferredHeight: telemetry.count > 0 ? telemetry.count * root.rowHeight
+          : Math.max(root.rowHeight * 2, emptyState.implicitHeight + Commons.Style.space(16))
 
         ListView {
           id: list
@@ -380,7 +387,8 @@ Ui.KeyboardPanel {
                     strings.t(entry.status ? "status." + entry.status : (root.compact ? "profileCompact" : "methods.hwinfo_profile")),
                     entry.profileInput
                   ].filter(Boolean).join(" · ") : [
-                    entry.status ? strings.t("status." + entry.status) : strings.t("methods." + entry.method),
+                    entry.status ? strings.t("status." + (root.compact && entry.status === "sampler_unavailable"
+                      ? "sampler_unavailable_short" : entry.status)) : strings.t("methods." + entry.method),
                     root.compact ? entry.unit : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
                   ].filter(Boolean).join(" · ")
                   font.pixelSize: Commons.Style.font.caption
@@ -420,6 +428,7 @@ Ui.KeyboardPanel {
         }
 
         Label {
+          id: emptyState
           anchors.centerIn: parent
           width: Math.max(0, parent.width - Commons.Style.space(20))
           horizontalAlignment: Text.AlignHCenter

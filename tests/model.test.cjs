@@ -48,6 +48,26 @@ test("a changed source restarts statistics, and limits and contracts are not tra
   }
 });
 
+test("only new RAPL service averages count and zero is a measurement", () => {
+  const service = (value, sampleMs) => model.snapshot(JSON.stringify(data(value, {
+    method: "rapl_service", source: "omarchy-hwinfo-rapl", sampleMs,
+    status: value === null ? "sampler_unavailable" : "",
+  })));
+  const first = service(0, 5000);
+  assert.ok(first);
+  let stats = model.sampleStats(first, empty, 1);
+  stats = model.sampleStats(first, stats, 2);
+  const latest = service(30, 10000);
+  stats = model.sampleStats(latest, stats, 3);
+  stats = model.sampleStats(service(null), stats, 4);
+  stats = model.sampleStats(latest, stats, 5);
+  const row = model.table(latest, stats, empty, "electrical", false)[1];
+  assert.deepEqual([row.reading, row.lo, row.hi, row.mean, row.places], [30, 0, 30, 15, 0]);
+  for (const [value, stamp] of [[1, undefined], [1.5, 5000], [10001, 5000], [1, -1], [null, 5000]]) {
+    assert.equal(service(value, stamp), null);
+  }
+});
+
 test("a present but unreadable sensor keeps its history through a long gap", () => {
   let stats = model.sampleStats(data(5), empty, 1);
   for (let tick = 2; tick < 50; ++tick) stats = model.sampleStats(data(null), stats, tick);

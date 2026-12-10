@@ -1,0 +1,37 @@
+[Unit]
+Description=Omarchy Hardware Sensors package power sample
+ConditionPathIsDirectory=/sys/devices/virtual/powercap
+
+[Service]
+Type=oneshot
+User=omarchy-hwinfo
+Group=omarchy-hwinfo
+RootDirectory=/usr/lib/omarchy-hwinfo/rapl-root
+ExecStart=/rapl-sampler
+MountAPIVFS=no
+# PrivateNetwork otherwise mounts a full sysfs even with MountAPIVFS=no.
+BindReadOnlyPaths=/usr/lib/omarchy-hwinfo/rapl-root/sys:/sys:norbind
+BindReadOnlyPaths=/sys/devices/virtual/powercap
+RuntimeDirectory=omarchy-hwinfo
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+TimeoutStartSec=8s
+TimeoutStopSec=2s
+LimitCORE=0
+
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @network-io @debug @raw-io open_by_handle_at name_to_handle_at
+SystemCallErrorNumber=EPERM

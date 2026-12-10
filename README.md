@@ -10,44 +10,48 @@
 
 **Current / Min / Max / Avg** share one set of samples across views. `R` resets the statistics; `Esc` closes the panel. Click a group heading to collapse it, or use `G` to focus the table and `↑`/`↓` and `Enter` to navigate. The collector refreshes about every 1.5 seconds while the panel is open.
 
+The panel grows to fit the visible rows, up to the available height of the monitor it opens on. The table scrolls when the rows no longer fit; the tabs and column headers stay visible.
+
+On systems with one confirmed CPU package, its power, limits, CPU voltages and temperatures share one collapsible device heading, like the GPU sections. The same heading is used in each view that has matching rows. When Linux cannot establish a single package, CPU sensor sources stay separate rather than assigning a reading to the wrong socket.
+
+**Memory / DIMMs** groups system-memory readings identified by driver labels, a board profile, or a DIMM thermal driver. Electrical shows shared DRAM rails. Temperature shows memory temperatures, including module sensors exposed by [`jc42`](https://docs.kernel.org/hwmon/jc42.html) and [`spd5118`](https://docs.kernel.org/hwmon/spd5118.html). All sensors can show both. An I²C device address distinguishes module sensors when available; it is not a motherboard slot number. Unmapped board channels and GPU memory stay with their original devices. The widget does not scan the memory bus or infer per-stick voltage or wattage from a shared rail.
+
 ## Install
 
-Requires a Quickshell-based Omarchy with the `KeyboardPanel` plugin kit and `/usr/bin/python3` (3.9+). No extra Python packages or root access are needed. Run these commands from a terminal in the Omarchy session:
+Requires Omarchy with the Quickshell `KeyboardPanel` plugin kit, `/usr/bin/python3` (3.9+), and `jq`. The full install also needs x86-64 and the standard Arch `base-devel` tools. Run these commands from a terminal in the Omarchy session as your desktop user, **not** under `sudo`:
 
 ```bash
 git clone https://github.com/TyphooN-/omarchy-hwinfo.git
 cd omarchy-hwinfo
 
-# Create a new plugin directory; stop rather than overwriting an existing copy.
-plugin_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/typhoon.hwinfo"
-mkdir -p -- "$(dirname -- "$plugin_dir")" &&
-  mkdir -- "$plugin_dir" &&
-  install -m 0644 manifest.json SensorWidget.qml SensorPanel.qml Model.js collector.py "$plugin_dir/" &&
-  install -Dm0644 i18n/en.json "$plugin_dir/i18n/en.json" &&
-  omarchy plugin validate "$plugin_dir" &&
-  omarchy-shell shell rescanPlugins &&
-  omarchy plugin enable typhoon.hwinfo --section right
+bash install.sh
 ```
 
-If the plugin directory already exists, back up the installed copy before replacing it. To remove the widget from the bar without deleting files, run `omarchy plugin disable typhoon.hwinfo`.
+The default install builds a local Arch package and asks for administrator authorization to install it and start `omarchy-hwinfo-rapl.timer`. The timer shares rounded CPU package watts locally when Linux exposes a usable counter. It does not grant privileges to the widget or change the raw counter's permissions. Initial watts can take a few seconds to appear. Unsupported hardware still shows its other sensors.
+
+- **No administrator access:** `bash install.sh --widget-only` does not install or change the sampler or its timer. Direct Linux readings still work. Omarchy's generic Git plugin installer also installs only the widget.
+- **Update:** Pull the updated source in this checkout and rerun `bash install.sh`. An existing widget keeps its bar placement and enabled/disabled setting. The installer prints a backup path and restarts Omarchy's shell to load changed widget files; open applications are not restarted. Rerun the installer if first-time widget registration was interrupted.
+- **Stop sharing package watts:** `sudo systemctl disable --now omarchy-hwinfo-rapl.timer`. The widget stops using a snapshot when it is more than eight seconds old; directly readable measurements still work. To remove the companion package too, run `sudo pacman -R omarchy-hwinfo-rapl`. To hide the widget without deleting it, run `omarchy plugin disable typhoon.hwinfo`.
+
+See [CPU package power](docs/cpu-package-power.md) for the sampler's permission model and verification limits.
 
 ## What the numbers mean
 
 | Source | Entries shown | Interpretation |
 | --- | --- | --- |
 | Linux `hwmon` | Power, voltages, current, temperatures, fan RPM, clocks and humidity | Instantaneous power is preferred when reported; otherwise the driver’s average is labeled. Configured caps are separate rows, not draw. GPUs retain their PCI address even when model names match. |
-| Intel/AMD `powercap` | Available package and subdomain readings and power limits | For energy-only counters, watts are the change in joules divided by elapsed monotonic seconds. First samples, permission errors and invalid intervals are not zero. Package and subdomain readings can overlap. |
+| Intel/AMD `powercap` | Available package and subdomain readings and power limits | For energy-only counters, watts are the change in joules divided by elapsed time. Protected package counters use the installed sampler when available; those readings are labeled **RAPL service average**. Package and subdomain readings can overlap. |
 | AMD Navi 21 firmware | SoC and memory VID for supported `gpu_metrics` v1.3 tables; GFX VID when core voltage is unavailable | These are voltage requests reported by the firmware, not independent multimeter measurements. One PPT reading does not imply separate per-rail power sensors or wall power. |
 | Motherboard `hwmon` | Named channels and unknown electrical inputs | Fixed Nuvoton supply pins can be named from the driver’s pin mapping. `inN` rows without driver labels or explicit mappings are not identified PSU rails; a voltage divider can make their raw value different from the rail voltage. |
 | PMBus and batteries | Direct readings, or conservative `V × A` estimates where appropriate | PMBus estimates pair unique, explicitly matching instantaneous channels on the same chip/page only. Battery power is a rate magnitude; the reported battery status gives direction. USB-C UCSI values are negotiated, not actual draw. |
 
-NVIDIA and other devices are shown only where a Linux `hwmon` driver exports sensors. This version does not query NVIDIA’s proprietary interface, MSRs, EC registers, or vendor APIs. The plugin never changes permissions. If the CPU energy counter is root-only, its row shows **Permission denied**. Actual wall power, PSU rail power, and per-rail GPU watts require dedicated exposed telemetry; the plugin does not infer them from TDP, utilization, or unrelated rails.
+NVIDIA and other devices are shown only where a Linux `hwmon` driver exports sensors. This version does not query NVIDIA’s proprietary interface, MSRs, EC registers, or vendor APIs. Measurements without a usable direct reading or fallback show as unavailable rather than zero. Actual wall power, PSU rail power, and per-rail GPU watts require dedicated exposed telemetry; the plugin does not infer them from TDP, utilization, or unrelated rails.
 
 ### MSI MS-7883 voltage profile
 
-For the MSI X99A GODLIKE GAMING rev. 1.0 with a single NCT6792 hwmon device driven by Linux `nct6775`, the plugin uses a [15-input HWiNFO voltage profile](docs/ms-7883-voltage-profile.md). Each profiled row is an estimate and retains the raw Linux input and multiplier. VCCIN (`in0_input`), CPU SA, CPU VCCIO, Vcore (`in10_input`) and Ring appear beside the Intel package wattage when there is one unambiguous package; otherwise they stay with the board. The map was verified with emulated ADC inputs, not by measuring the physical board. Explicit driver labels and ordinary readings on other hardware are unchanged.
+For the MSI X99A GODLIKE GAMING rev. 1.0 with a single NCT6792 hwmon device driven by Linux `nct6775`, the plugin uses a [15-input HWiNFO voltage profile](docs/ms-7883-voltage-profile.md). Each profiled row is an estimate and retains the raw Linux input and multiplier. VCCIN (`in0_input`), CPU SA, CPU VCCIO, Vcore (`in10_input`) and Ring appear under the CPU when the package is unambiguous; otherwise they stay with the board. The profiled DRAM rails (`in12_input` and `in13_input`) appear under **Memory / DIMMs** regardless of CPU package identification. The map was verified with emulated ADC inputs, not by measuring the physical board. Explicit driver labels take precedence over the profile.
 
-Intel package watts come from the same [RAPL counter used by btop 1.4.8](https://github.com/aristocratos/btop/blob/v1.4.8/src/linux/btop_collect.cpp#L1032-L1068). They appear after two valid samples when the user's process has read access. btop's binary can have capabilities that an ordinary launcher does not inherit. The plugin does not execute btop or sudo, change access policy, derive package wattage from voltage, or treat configured limits as readings.
+On supported systems, Intel package watts can come from the same [RAPL counter used by btop 1.4.8](https://github.com/aristocratos/btop/blob/v1.4.8/src/linux/btop_collect.cpp#L1032-L1068). The widget never runs `btop` or `sudo`; it reads Linux directly or consumes the sampler's package average. Voltages, requested VID and configured power limits are separate from measured watts.
 
 References: [Linux hwmon ABI](https://docs.kernel.org/hwmon/sysfs-interface.html), [AMD GPU hwmon](https://docs.kernel.org/gpu/amdgpu/thermal.html), [powercap](https://docs.kernel.org/power/powercap/powercap.html), [PMBus](https://docs.kernel.org/hwmon/pmbus.html), [power supply class](https://docs.kernel.org/power/power_supply_class.html).
 
@@ -63,6 +67,8 @@ node --test tests/model.test.cjs
 omarchy plugin validate "$PWD"
 omarchy agent look plugin "$PWD"
 ```
+
+`bash install.sh --build-package DIRECTORY` builds the companion package for inspection without installing it or starting the timer.
 
 ## License
 

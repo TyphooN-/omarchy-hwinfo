@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "typhoon.hwinfo",
   "name": "Hardware Sensors",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "author": "TyphooN",
   "description": "Live hardware readings in Electrical, Temperature, and All sensors views.",
   "kinds": ["bar-widget"],

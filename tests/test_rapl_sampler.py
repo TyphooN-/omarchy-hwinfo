@@ -1,0 +1,128 @@
+"""Native sampler tests. No service, capabilities, or real counters are modified."""
+import json
+import os
+import selectors
+import shlex
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class RaplSamplerTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        self.tree = self.work / "powercap"
+        self.out = self.work / "output"
+        self.tree.mkdir()
+        self.out.mkdir()
+
+    def compile(self, source):
+        self.assertTrue((ROOT / "packaging/rapl-sampler.c").is_file(), "native package-power sampler is missing")
+        binary = self.work / "sampler"
+        result = subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c17", "-Wall", "-Wextra", "-Werror",
+                                 "-O2", str(ROOT / source), "-o", str(binary)],
+                                text=True, capture_output=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return binary
+
+    def zone(self, driver, zone, label, before, top=1_000_000_000):
+        path = self.tree / driver / zone
+        path.mkdir(parents=True)
+        for key, value in {"name": label, "energy_uj": before, "max_energy_range_uj": top}.items():
+            (path / key).write_text(f"{value}\n", encoding="ascii")
+        return path
+
+    def sample(self, binary, expected, update=lambda: None, *, args=()):
+        with subprocess.Popen([binary, self.tree, self.out, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as child:
+            try:
+                assert child.stdout is not None
+                with selectors.DefaultSelector() as ready:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(timeout=5), "native baseline capture timed out")
+                self.assertEqual(child.stdout.readline().strip(), str(expected))
+                update()
+                _, stderr = child.communicate("\n", timeout=5)
+                self.assertEqual(child.returncode, 0, stderr)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate(timeout=5)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["power.json"])
+        return json.loads((self.out / "power.json").read_text())
+
+    def test_package_only_native_snapshot_keeps_zone_identity_and_drops_raw_energy(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        msr = self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        mmio = self.zone("intel-rapl-mmio", "intel-rapl-mmio:0", "package-0", 11_000_000)
+        amd = self.zone("amd-rapl", "amd-rapl:a", "package-4-die-2", 123_456_789)
+        reset = self.zone("intel-rapl", "intel-rapl:2", "package-2", 20_000_000)
+        self.zone("intel-rapl", "intel-rapl:0:0", "core", 10_000_000)
+        self.zone("intel-rapl", "intel-rapl:1", "psys", 10_000_000)
+        self.zone("other", "other:0", "package-0", 10_000_000)
+        fake = self.zone("intel-rapl", "intel-rapl:3", "package-3", 23_000_000)
+        (fake / "energy_uj").unlink()
+        (fake / "energy_uj").symlink_to(msr / "energy_uj")
+        (msr.parent / "intel-rapl:4").symlink_to(msr, target_is_directory=True)
+        old = self.out / "power.json"
+        old.write_text("previous snapshot\n", encoding="ascii")
+
+        def update():
+            self.assertEqual(old.read_text(), "previous snapshot\n")
+            for zone, value in [(msr, 68_000_000), (mmio, 71_000_000), (reset, 1_000_000)]:
+                (zone / "energy_uj").write_text(f"{value}\n", encoding="ascii")
+
+        with old.open() as previous_handle:
+            result = self.sample(binary, 4, update)
+            self.assertEqual(previous_handle.read(), "previous snapshot\n")
+        self.assertEqual(set(result), {"version", "sampled_ms", "zones"})
+        self.assertEqual(result["version"], 1)
+        self.assertGreater(result["sampled_ms"], 0)
+        self.assertCountEqual(result["zones"], [
+            {"zone": "intel-rapl:0", "name": "package-0", "watts": 29},
+            {"zone": "intel-rapl-mmio:0", "name": "package-0", "watts": 30},
+            {"zone": "amd-rapl:a", "name": "package-4-die-2", "watts": 0},
+        ])
+        self.assertEqual(old.stat().st_mode & 0o777, 0o644)
+        self.assertEqual((amd / "energy_uj").read_text(), "123456789\n")
+
+    def test_final_counter_reads_use_each_zones_actual_elapsed_time(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        nominal = self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        delayed = self.zone("intel-rapl-mmio", "intel-rapl-mmio:1", "package-1", 10_000_000)
+        too_late = self.zone("amd-rapl", "amd-rapl:2", "package-2", 10_000_000)
+
+        def update():
+            for path, energy in ((nominal, 68_000_000), (delayed, 100_000_000), (too_late, 130_030_000)):
+                (path / "energy_uj").write_text(f"{energy}\n", encoding="ascii")
+
+        result = self.sample(binary, 3, update, args=("delayed-final-reads",))
+        self.assertCountEqual(result["zones"], [
+            {"zone": "intel-rapl:0", "name": "package-0", "watts": 29},
+            {"zone": "intel-rapl-mmio:1", "name": "package-1", "watts": 30},
+        ])
+
+    def test_empty_then_late_driver_and_invalid_intervals(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        self.assertEqual(self.sample(binary, 0)["zones"], [])
+        self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        self.assertEqual(self.sample(binary, 1)["zones"], [{"zone": "intel-rapl:0", "name": "package-0", "watts": 0}])
+        result = subprocess.run([binary, "delta"], text=True, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_installed_entry_point_accepts_no_client_options(self):
+        binary = self.compile("packaging/rapl-sampler.c")
+        result = subprocess.run([binary, str(self.tree), str(self.out)], text=True, capture_output=True,
+                                timeout=5, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(list(self.out.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

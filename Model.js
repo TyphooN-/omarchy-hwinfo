@@ -3,8 +3,9 @@ var units = { power: "W", voltage: "V", current: "A", vid: "V", limit: "W", temp
 var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature: 1,
                  fan: 0, clock: 0, percent: 0 }
 var electrical = ["power", "voltage", "current", "vid", "limit"]
-var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated", "hwinfo_profile"]
-var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable"]
+var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
+               "hwinfo_profile", "rapl_service"]
+var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable", "sampler_unavailable"]
 
 function boundedString(value, n) {
   return typeof value === "string" && value.length <= n
@@ -15,6 +16,13 @@ function validProfile(row) {
   if (row.value === null) return row.rawMv === null
   return Number.isInteger(row.rawMv) && row.rawMv >= 0 && row.rawMv <= 4080
     && row.value === row.rawMv * row.scale / 1000
+}
+
+function validRaplService(row) {
+  if (row.kind !== "power") return false
+  if (row.value === null) return row.sampleMs === undefined
+  return Number.isSafeInteger(row.sampleMs) && row.sampleMs >= 0
+    && Number.isInteger(row.value) && row.value >= 0 && row.value <= 10000
 }
 
 function snapshot(line) {
@@ -39,7 +47,8 @@ function snapshot(line) {
             || !boundedString(r.source, 144) || !Object.prototype.hasOwnProperty.call(units, r.kind)
             || methods.indexOf(r.method) < 0 || statuses.indexOf(r.status) < 0
             || (r.value !== null && (!Number.isFinite(r.value) || Math.abs(r.value) > 1e9))
-            || (r.method === "hwinfo_profile" && !validProfile(r))) return null
+            || (r.method === "hwinfo_profile" && !validProfile(r))
+            || (r.method === "rapl_service" && !validRaplService(r))) return null
         seenRows[r.id] = true
       }
     }
@@ -74,18 +83,19 @@ function sampleStats(data, previous, tick) {
       var fingerprint = provenance(row)
       var before = previous[id]
       if (!tracked(row)) return
-      if (row.value === null) {
-        if (before && before.fingerprint === fingerprint)
-          output[id] = { lo: before.lo, hi: before.hi, mean: before.mean, count: before.count,
-                        tick: tick, fingerprint: fingerprint }
+      var stamp = row.method === "rapl_service" ? row.sampleMs : undefined
+      var sameSource = before && before.fingerprint === fingerprint
+      if (row.value === null || (sameSource && stamp !== undefined && stamp <= before.sampleMs)) {
+        if (sameSource) output[id] = Object.assign({}, before, { tick: tick })
         return
       }
-      if (!before || before.fingerprint !== fingerprint)
-        output[id] = { lo: row.value, hi: row.value, mean: row.value, count: 1, tick: tick, fingerprint: fingerprint }
+      if (!sameSource)
+        output[id] = { lo: row.value, hi: row.value, mean: row.value, count: 1,
+          tick: tick, fingerprint: fingerprint, sampleMs: stamp }
       else
         output[id] = { lo: Math.min(before.lo, row.value), hi: Math.max(before.hi, row.value),
           mean: before.mean + (row.value - before.mean) / (before.count + 1), count: before.count + 1,
-          tick: tick, fingerprint: fingerprint }
+          tick: tick, fingerprint: fingerprint, sampleMs: stamp }
     })
   })
   return output
@@ -110,7 +120,8 @@ function table(data, stats, collapsed, view, stale) {
       if (stat && stat.fingerprint !== provenance(row)) stat = null
       var profiled = row.method === "hwinfo_profile"
       rows.push({ rowId: id, groupId: group.id, isGroup: false, folded: false, title: row.label,
-        detail: row.source, count: 0, unit: units[row.kind], places: decimals[row.kind], method: row.method,
+        detail: row.source, count: 0, unit: units[row.kind], places: row.method === "rapl_service" ? 0 : decimals[row.kind],
+        method: row.method,
         status: row.status, hasCurrent: !stale && row.value !== null, hasStats: Boolean(stat),
         rawMv: profiled && !stale && row.rawMv !== null ? row.rawMv : -1, profileScale: profiled ? row.scale : 0,
         reading: row.value === null ? 0 : row.value, lo: stat ? stat.lo : 0, hi: stat ? stat.hi : 0, mean: stat ? stat.mean : 0 })

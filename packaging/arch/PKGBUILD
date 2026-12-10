@@ -1,0 +1,33 @@
+# Maintainer: TyphooN
+pkgname=omarchy-hwinfo-rapl
+pkgver=1.4.0
+pkgrel=1
+pkgdesc='Confined system sampler for Omarchy Hardware Sensors CPU package power'
+arch=('x86_64')
+url='https://github.com/TyphooN-/omarchy-hwinfo'
+license=('GPL-3.0-only')
+depends=('systemd')
+makedepends=('gcc' 'glibc')
+options=('!debug' '!lto')
+source=('rapl-sampler.c' 'omarchy-hwinfo-rapl.service' 'omarchy-hwinfo-rapl.timer' 'omarchy-hwinfo-rapl.conf' 'LICENSE')
+sha256sums=('3cceaa299ae58df976ebe2ea4c804a1221e09ba3a4047d43084595341e33dc54'
+            '7f949573f401be00afa7dfb880076ada32dda6ccc48586b16079de8f056f64a0'
+            '451de84faecf6ff659596040080e3bf1aadddd10ab7b9e8190135ebc82b8d718'
+            '56cf609625a204801e5fbdb9859baa1adaa7375463b0ffe8ee1bc57fc9299bd4'
+            '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
+
+build() {
+  cd "$srcdir"
+  cc $CPPFLAGS $CFLAGS -std=c17 -Wall -Wextra -Wformat=2 -static-pie rapl-sampler.c $LDFLAGS -o rapl-sampler
+}
+
+package() {
+  cd "$srcdir"
+  local root="$pkgdir/usr/lib/omarchy-hwinfo/rapl-root"
+  install -d -m0755 "$root/sys/devices/virtual/powercap" "$root/run/omarchy-hwinfo"
+  install -Dm0755 rapl-sampler "$root/rapl-sampler"
+  install -Dm0644 omarchy-hwinfo-rapl.service "$pkgdir/usr/lib/systemd/system/omarchy-hwinfo-rapl.service"
+  install -Dm0644 omarchy-hwinfo-rapl.timer "$pkgdir/usr/lib/systemd/system/omarchy-hwinfo-rapl.timer"
+  install -Dm0644 omarchy-hwinfo-rapl.conf "$pkgdir/usr/lib/sysusers.d/omarchy-hwinfo-rapl.conf"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

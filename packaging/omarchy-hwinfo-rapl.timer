@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh coarse Omarchy Hardware Sensors package power readings
+
+[Timer]
+OnCalendar=*-*-* *:*:0/5
+AccuracySec=250ms
+Unit=omarchy-hwinfo-rapl.service
+
+[Install]
+WantedBy=timers.target
