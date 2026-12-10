@@ -1,0 +1,10 @@
+# Local Windows servicing media and hardware-research receipts.
+/windows-recon/
+/research/
+/config-temp/
+/config.log
+
+# Local interpreter and test output.
+__pycache__/
+*.py[cod]
+.pytest_cache/
