@@ -1,0 +1,133 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const model = vm.createContext({});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../Model.js"), "utf8"), model);
+
+function data(value, options = {}) {
+  return { version: 1, truncated: false, groups: [{ id: "group-a", label: "Board", detail: "mock", sensors: [
+    { id: "watts", label: "Driver power", kind: "power", value, method: "reading", source: "hwmon/power1_input",
+      status: value === null ? "denied" : "", ...options },
+  ] }] };
+}
+
+const empty = Object.create(null);
+const plain = (obj) => JSON.parse(JSON.stringify(obj));
+
+test("validate protocol, duplicate IDs and unknown channel types", () => {
+  assert.equal(model.snapshot("{"), null);
+  assert.equal(model.snapshot(" ".repeat(1048577)), null);
+  assert.equal(model.snapshot(JSON.stringify(data(2, { kind: "__proto__" }))), null);
+  const invalid = data(2);
+  invalid.groups.push(invalid.groups[0]);
+  assert.equal(model.snapshot(JSON.stringify(invalid)), null);
+  assert.equal(model.snapshot(JSON.stringify(data("0"))), null);
+  assert.deepEqual(plain(model.snapshot(JSON.stringify(data(0)))), data(0));
+});
+
+test("only real samples participate in session statistics; zero counts", () => {
+  let stats = empty;
+  for (const [i, value] of [4, null, 0, 8].entries()) stats = model.sampleStats(data(value), stats, i);
+  const r = model.table(data(null), stats, empty, false, false)[1];
+  assert.deepEqual([r.hasCurrent, r.status, r.lo, r.hi, r.mean], [false, "denied", 0, 8, 4]);
+  const reset = model.table(data(8), model.sampleStats(data(8), empty, 4), empty, false, false)[1];
+  assert.deepEqual([reset.lo, reset.hi, reset.mean], [8, 8, 8]);
+});
+
+test("a changed source restarts statistics, and limits and contracts are not tracked", () => {
+  const first = model.sampleStats(data(100), empty, 1);
+  const changed = data(5, { method: "estimated", source: "vin × iin" });
+  assert.equal(model.table(changed, model.sampleStats(changed, first, 2), empty, false, false)[1].mean, 5);
+  for (const method of ["limit", "contract"]) {
+    const d = data(100, { method });
+    assert.equal(model.table(d, model.sampleStats(d, empty, 1), empty, false, false)[1].hasStats, false);
+  }
+});
+
+test("a present but unreadable sensor keeps its history through a long gap", () => {
+  let stats = model.sampleStats(data(5), empty, 1);
+  for (let tick = 2; tick < 50; ++tick) stats = model.sampleStats(data(null), stats, tick);
+  const stopped = model.table(data(null), stats, empty, false, false)[1];
+  assert.deepEqual([stopped.hasCurrent, stopped.hasStats, stopped.mean], [false, true, 5]);
+  const recovered = model.table(data(15), model.sampleStats(data(15), stats, 50), empty, false, false)[1];
+  assert.deepEqual([recovered.lo, recovered.hi, recovered.mean], [5, 15, 10]);
+});
+
+test("collapsed groups, electrical filtering and stale-current presentation", () => {
+  const mixed = data(0);
+  mixed.groups[0].sensors.push({ ...mixed.groups[0].sensors[0], id: "temp", kind: "temperature", value: 36 });
+  const stats = model.sampleStats(mixed, empty, 1);
+  assert.equal(model.table(mixed, stats, empty, false, false).length, 2);
+  assert.equal(model.table(mixed, stats, { "group-a": true }, true, false).length, 1);
+  const stale = model.table(mixed, stats, empty, true, true);
+  assert.equal(stale.length, 3);
+  assert.equal(stale[1].hasStats, true);
+  assert.equal(stale[1].hasCurrent, false);
+});
+
+test("board estimates carry validated raw millivolts and their multiplier", () => {
+  const row = { kind: "voltage", label: "VCCIN", method: "hwinfo_profile", source: "nct6792/in0_input",
+                rawMv: 1216, scale: 2 };
+  const snapshot = (value, extra = {}) => model.snapshot(JSON.stringify(data(value, { ...row, ...extra })));
+  const ok = snapshot(2.432);
+  assert.ok(ok);
+  const r = model.table(ok, empty, empty, false, false)[1];
+  assert.deepEqual([r.reading, r.rawMv, r.profileScale, r.detail], [2.432, 1216, 2, "nct6792/in0_input"]);
+  assert.equal(model.table(ok, empty, empty, false, true)[1].hasCurrent, false);
+  assert.ok(snapshot(null, { rawMv: null }));
+  assert.ok(snapshot(0, { rawMv: 0 }));
+  for (const [value, extra] of [[2.4, {}], [2.432, { rawMv: "1216" }], [2.432, { scale: 3 }],
+                                [null, {}], [2.432, { rawMv: null }], [2.432, {kind: "power"}],
+                                [-2.432, { rawMv: -1216 }]]) {
+    assert.equal(snapshot(value, extra), null);
+  }
+});
+
+test("raw input updates do not reset estimates but a scale change does", () => {
+  const fields = { kind: "voltage", label: "VCCIN", method: "hwinfo_profile", source: "nct6792/in0_input",
+                   scale: 2 };
+  const snapshot = (value, rawMv, scale = 2) => data(value, { ...fields, rawMv, scale });
+  let stats = model.sampleStats(snapshot(2.4, 1200), empty, 1);
+  const next = snapshot(2.8, 1400);
+  stats = model.sampleStats(next, stats, 2);
+  const r = model.table(next, stats, empty, false, false)[1];
+  assert.deepEqual([r.lo, r.hi], [2.4, 2.8]);
+  const rescaled = snapshot(1.4, 1400, 1);
+  const fresh = model.table(rescaled, model.sampleStats(rescaled, stats, 3), empty, false, false)[1];
+  assert.deepEqual([fresh.lo, fresh.hi], [1.4, 1.4]);
+});
+
+test("updates data in place without removing identical rows", () => {
+  const values = [];
+  const edits = [];
+  const list = {
+    get count() { return values.length; },
+    get: (i) => values[i],
+    append: (r) => { edits.push("append"); values.push({ ...r }); },
+    insert: (i, r) => { edits.push("insert"); values.splice(i, 0, { ...r }); },
+    remove: (i, n) => { edits.push("remove"); values.splice(i, n); },
+    move: (i, j) => { edits.push("move"); values.splice(j, 0, values.splice(i, 1)[0]); },
+    setProperty: (i, k, v) => { edits.push(k); values[i][k] = v; },
+  };
+  const tab = (v) => model.table(data(v), empty, empty, false, false);
+  model.sync(list, tab(2));
+  const row = list.get(1);
+  edits.length = 0;
+  model.sync(list, tab(3));
+  assert.equal(list.get(1), row);
+  assert.deepEqual(edits, ["reading"]);
+});
+
+test("keeps markup-shaped labels only as data and renders owned hardware text as plain text", () => {
+  const payload = '<img src="https://example.invalid/tracker">';
+  const d = data(1, { label: payload });
+  assert.equal(model.table(model.snapshot(JSON.stringify(d)), empty, empty, true, false)[1].title, payload);
+  const qml = fs.readFileSync(path.join(__dirname, "../SensorPanel.qml"), "utf8");
+  assert.match(qml, /component Label: Text\s*\{\s*textFormat: Text\.PlainText/);
+  assert.equal((qml.match(/\bText\s*\{/g) || []).length, 1);
+  assert.doesNotMatch(qml, /tooltipText:.*(?:title|detail|source|entry\.)/);
+});

@@ -1,0 +1,317 @@
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SysfsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.sysfs = Path(scratch.name)
+
+    def put(self, path, **files):
+        target = self.sysfs / path
+        target.mkdir(parents=True, exist_ok=True)
+        for key, value in files.items():
+            if isinstance(value, bytes):
+                (target / key).write_bytes(value)
+            else:
+                (target / key).write_text(str(value) + "\n", encoding="utf-8")
+        return target
+
+    def link(self, name, target):
+        path = self.sysfs / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target, target_is_directory=True)
+
+    def ms7883(self, **files):
+        self.put("class/dmi/id", board_vendor="MSI", board_name="X99A GODLIKE GAMING (MS-7883)",
+                 board_version="1.0")
+        driver = self.put("bus/platform/drivers/nct6775")
+        chip = self.put("devices/platform/nct6775.2576/hwmon/hwmon4", name="nct6792", **files)
+        self.link("devices/platform/nct6775.2576/driver", driver)
+        self.link("class/hwmon/hwmon4", chip)
+        return chip
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-IB", str(ROOT / "collector.py"), "--sysfs", str(self.sysfs), *args],
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+
+    def snapshot(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def test_separates_power_voltage_current_and_limits_with_correct_units(self):
+        chip = self.put("devices/pci/0000:03:00.0/hwmon/hwmon8", name="amdgpu", in0_input=824,
+                        in0_label="vddgfx", power1_average=28_500_000, power1_input=29_500_000,
+                        power1_cap=250_000_000, curr1_input=4200, temp1_input=39000,
+                        fan1_input=0, freq1_input=875_000_000)
+        self.link("class/hwmon/hwmon8", chip)
+        self.link("class/hwmon/hwmon9", chip)  # redundant class alias
+        group, = self.snapshot()["groups"]
+        self.assertEqual((group["kind"], group["id"]), ("gpu", "gpu:0000:03:00.0"))
+        sensors = {item["id"]: (item["kind"], item["value"], item["method"]) for item in group["sensors"]}
+        self.assertEqual(sensors, {
+            "power1_input": ("power", 29.5, "reading"),
+            "power1_cap": ("limit", 250.0, "limit"),
+            "in0_input": ("voltage", 0.824, "reading"),
+            "curr1_input": ("current", 4.2, "reading"),
+            "temp1_input": ("temperature", 39.0, "reading"),
+            "fan1_input": ("fan", 0, "reading"),
+            "freq1_input": ("clock", 875, "reading"),
+        })
+
+    def test_known_chip_rails_stay_distinct_from_unverified_board_inputs(self):
+        self.put("class/dmi/id", board_vendor="MSI", board_name="X99A GODLIKE GAMING (MS-7883)")
+        self.put("class/hwmon/hwmon4", name="nct6792", in0_input=1216, in1_input=968, in2_input=3248,
+                 in3_input=3264, in7_input=3376, in8_input=3280, in12_input="unavailable",
+                 in4_input=0, cpu0_vid=1220)
+        board, = self.snapshot()["groups"]
+        self.assertEqual(board["kind"], "board")
+        self.assertIn("MS-7883", board["label"])
+        sensors = {row["id"]: row for row in board["sensors"]}
+        for key, label in (("in2", "AVSB"), ("in3", "3VCC"), ("in7", "3VSB"), ("in8", "VBAT")):
+            self.assertIn(label, sensors[key + "_input"]["label"])
+            self.assertEqual(sensors[key + "_input"]["method"], "reading")
+        self.assertEqual(sensors["in0_input"]["label"], "in0")
+        self.assertEqual(sensors["in1_input"]["method"], "raw")
+        self.assertEqual(sensors["in4_input"]["value"], 0)
+        self.assertEqual(sensors["cpu0_vid"]["kind"], "vid")
+        self.assertEqual(sensors["cpu0_vid"]["value"], 1.22)
+        self.assertIsNone(sensors["in12_input"]["value"])
+        self.assertEqual(sensors["in12_input"]["status"], "unavailable")
+
+    def test_ms7883_maps_each_channel_from_linux_units_without_double_scaling(self):
+        # Independent Windows/Linux guest baseline from the controlled sweep.
+        expected = [
+            ("VCCIN", 1200, 2, 2.400), ("+5V", 976, 5, 4.880),
+            ("+3.3V (AVCC)", 3264, 1, 3.264), ("+3.3V (3VCC)", 3248, 1, 3.248),
+            ("+12V", 984, 12, 11.808), ("CPU SA", 960, 1, 0.960),
+            ("CPU VCCIO", 704, 1, 0.704), ("3VSB", 3376, 1, 3.376),
+            ("VBAT", 3280, 1, 3.280), ("VTT", 712, 1, 0.712), ("Vcore", 728, 1, 0.728),
+            ("Ring", 1032, 1, 1.032), ("DRAM CH_C/D", 688, 2, 1.376),
+            ("DRAM CH_A/B", 696, 2, 1.392), ("VIN7", 1880, 1, 1.880),
+        ]
+        chip = self.ms7883(**{f"in{i}_input": row[1] for i, row in enumerate(expected)})
+        self.link("class/hwmon/hwmon9", chip)  # same canonical device is not ambiguity
+        board, = self.snapshot()["groups"]
+        self.assertEqual(len(board["sensors"]), len(expected))
+        for i, row in enumerate(board["sensors"]):
+            with self.subTest(channel=i):
+                self.assertEqual(row["id"], f"in{i}_input")
+                self.assertEqual(row["source"], f"nct6792/in{i}_input")
+                self.assertEqual((row["kind"], row["method"]), ("voltage", "hwinfo_profile"))
+                self.assertEqual((row["label"], row["rawMv"], row["scale"], row["value"]), expected[i])
+
+    def test_ms7883_places_only_profiled_cpu_rails_beside_package_power(self):
+        self.ms7883(in0_input=1216, in3_input=3264, in5_input=968, in6_input=704,
+                     in10_input=984, in11_input=1032, in14_input=1880, cpu0_vid=800)
+        self.put("class/powercap/intel-rapl:0", name="package-0", energy_uj=25_000_000)
+        package, board = self.snapshot()["groups"]
+        self.assertEqual(package["kind"], "cpu_power")
+        self.assertEqual([(r["label"], r["value"], r["method"], r["source"]) for r in package["sensors"]], [
+            ("Package power", None, "counter", "powercap/energy_uj"),
+            ("VCCIN", 2.432, "hwinfo_profile", "nct6792/in0_input"),
+            ("CPU SA", 0.968, "hwinfo_profile", "nct6792/in5_input"),
+            ("CPU VCCIO", 0.704, "hwinfo_profile", "nct6792/in6_input"),
+            ("Vcore", 0.984, "hwinfo_profile", "nct6792/in10_input"),
+            ("Ring", 1.032, "hwinfo_profile", "nct6792/in11_input"),
+        ])
+        self.assertEqual([r["label"] for r in board["sensors"]], ["+3.3V (3VCC)", "VIN7", "CPU0_VID"])
+
+    def test_ms7883_keeps_profile_on_board_when_cpu_packages_are_ambiguous(self):
+        self.ms7883(in0_input=1216)
+        self.put("class/powercap/intel-rapl:0", name="package-0", energy_uj=25_000_000)
+        self.put("class/powercap/intel-rapl:1", name="package-1", energy_uj=26_000_000)
+        package1, package2, board = self.snapshot()["groups"]
+        self.assertEqual([r["kind"] for g in (package1, package2) for r in g["sensors"]], ["power", "power"])
+        self.assertEqual(board["sensors"][0]["label"], "VCCIN")
+
+    def test_ms7883_refuses_revision_chip_driver_and_ambiguous_instance_mismatches(self):
+        chip = self.ms7883(in0_input=1216)
+        for path, alternate in ((self.sysfs / "class/dmi/id/board_version", "2.0"),
+                                (self.sysfs / "class/dmi/id/board_vendor", "Other"),
+                                (self.sysfs / "class/dmi/id/board_name", "X99A GODLIKE GAMING"),
+                                (chip / "name", "nct6793")):
+            with self.subTest(path=path.name):
+                before = path.read_bytes()
+                path.write_text(alternate + "\n")
+                board, = self.snapshot()["groups"]
+                self.assertEqual((board["sensors"][0]["label"], board["sensors"][0]["method"]), ("in0", "raw"))
+                path.write_bytes(before)
+        other = self.put("devices/other/hwmon/hwmon7", name="nct6792", in0_input=900)
+        self.link("class/hwmon/hwmon7", other)
+        groups = self.snapshot()["groups"]
+        self.assertEqual([r["method"] for g in groups for r in g["sensors"]], ["raw", "raw"])
+        (self.sysfs / "class/hwmon/hwmon7").unlink()
+        (self.sysfs / "devices/platform/nct6775.2576/driver").unlink()
+        board, = self.snapshot()["groups"]
+        self.assertEqual(board["sensors"][0]["method"], "raw")
+
+    def test_ms7883_preserves_explicit_driver_labels_missing_reads_and_zero(self):
+        self.ms7883(in0_input=1200, in0_label="Explicit kernel label", in1_input="unavailable",
+                    in2_input=3264, in4_input=0, in5_input=961, in6_input=-8, in14_average=1880)
+        board, = self.snapshot()["groups"]
+        rows = {r["id"]: r for r in board["sensors"]}
+        self.assertEqual((rows["in0_input"]["label"], rows["in0_input"]["value"], rows["in0_input"]["method"]),
+                         ("Explicit kernel label", 1.2, "reading"))
+        self.assertEqual((rows["in1_input"]["value"], rows["in1_input"].get("rawMv"), rows["in1_input"]["status"],
+                          rows["in1_input"].get("scale")), (None, None, "unavailable", 5))
+        self.assertEqual((rows["in4_input"]["value"], rows["in4_input"].get("rawMv")), (0, 0))
+        self.assertEqual(rows["in5_input"]["method"], "raw")  # incompatible quantization
+        self.assertEqual(rows["in6_input"]["method"], "raw")  # not an unsigned ADC sample
+        self.assertEqual(rows["in14_average"]["method"], "raw")
+        self.assertNotIn("in3_input", rows)
+
+    def test_unreadable_instantaneous_uses_reported_average_without_faking_zero(self):
+        self.put("class/hwmon/hwmon1", name="pmbus", power1_input="invalid", power1_average=400000,
+                 power1_max=1_000_000, power1_label="pin", energy1_input=200_000)
+        group, = self.snapshot()["groups"]
+        sensor, = group["sensors"]
+        self.assertEqual((sensor["id"], sensor["value"], sensor["method"]),
+                         ("power1_average", 0.4, "driver_avg"))
+
+    def test_pci_identity_keeps_two_identical_gpus_separate_and_ignores_hwmon_index(self):
+        for index, slot in enumerate(("0000:03:00.0", "0001:03:00.0"), 1):
+            chip = self.put(f"devices/{slot}/hwmon/hwmon{index}", name="amdgpu", power1_average=index)
+            self.link(f"class/hwmon/hwmon{index}", chip)
+        groups = self.snapshot()["groups"]
+        self.assertEqual({group["id"] for group in groups}, {"gpu:0000:03:00.0", "gpu:0001:03:00.0"})
+        self.assertEqual({group["sensors"][0]["id"] for group in groups}, {"power1_average"})
+
+    def test_navi21_firmware_vid_does_not_duplicate_measured_vddgfx(self):
+        metrics = bytearray(120)
+        struct.pack_into("<HBB", metrics, 0, 120, 1, 3)
+        struct.pack_into("<HHH", metrics, 104, 825, 900, 1250)
+        gpu = self.put("devices/0000:07:00.0", device="0x73a1", gpu_metrics=bytes(metrics))
+        hwmon = self.put("devices/0000:07:00.0/hwmon/hwmon8", name="amdgpu", in0_input=872,
+                         power1_average=7_200_000)
+        self.link("class/hwmon/hwmon8", hwmon)
+        group, = self.snapshot()["groups"]
+        vid = [(r["label"], r["value"], r["method"]) for r in group["sensors"] if r["kind"] == "vid"]
+        self.assertEqual(vid, [("GPU memory VID", 1.25, "firmware"), ("GPU SoC VID", 0.825, "firmware")])
+        struct.pack_into("<HHH", metrics, 104, 65535, 0, 1250)
+        (gpu / "gpu_metrics").write_bytes(metrics)
+        self.assertEqual([r["value"] for r in self.snapshot()["groups"][0]["sensors"] if r["kind"] == "vid"], [1.25])
+        (gpu / "gpu_metrics").write_bytes(metrics[:-1])
+        self.assertFalse(any(r["kind"] == "vid" for r in self.snapshot()["groups"][0]["sensors"]))
+
+    def test_suspended_gpu_keeps_channels_but_does_not_read_live_values(self):
+        self.put("devices/0000:07:00.0/power", runtime_status="suspended")
+        hwmon = self.put("devices/0000:07:00.0/hwmon/hwmon8", name="amdgpu", in0_input=872,
+                         power1_average=7_200_000, power1_cap=120_000_000)
+        self.link("class/hwmon/hwmon8", hwmon)
+        self.assertEqual([(r["value"], r["status"]) for r in self.snapshot()["groups"][0]["sensors"]],
+                         [(None, "sleeping"), (None, "sleeping"), (None, "sleeping")])
+
+    def test_empty_machine_returns_a_complete_empty_snapshot(self):
+        self.assertEqual(self.snapshot(), {"version": 1, "groups": [], "truncated": False})
+
+    def test_rapl_reports_zone_watts_from_energy_delta_without_adding_subdomains(self):
+        from collector import Collector
+
+        root = self.put("devices/virtual/powercap/intel-rapl/intel-rapl:0", name="package-0",
+                        energy_uj=11_000_000, max_energy_range_uj=1_000_000_000,
+                        constraint_0_name="long_term", constraint_0_power_limit_uw=120_000_000)
+        child = self.put("devices/virtual/powercap/intel-rapl/intel-rapl:0/intel-rapl:0:0",
+                         name="core", energy_uj=5_000_000, max_energy_range_uj=1_000_000_000)
+        self.link("class/powercap/intel-rapl", root.parent)
+        self.link("class/powercap/intel-rapl:0", root)
+        self.link("class/powercap/intel-rapl:0:0", child)
+        now = [20.0]
+        collector = Collector(self.sysfs, clock=lambda: now[0])
+        first, = collector.snapshot()["groups"]
+        self.assertEqual({(r["kind"], r["value"], r["status"]) for r in first["sensors"]},
+                         {("power", None, "warming"), ("limit", 120.0, "")})
+        now[0] = 22.0
+        (root / "energy_uj").write_text("31000000\n")
+        (child / "energy_uj").write_text("11000000\n")
+        second, = collector.snapshot()["groups"]
+        self.assertEqual([(r["label"], r["value"], r["method"]) for r in second["sensors"]], [
+            ("Package power", 10.0, "counter"), ("CPU core domain power", 3.0, "counter"),
+            ("Package long_term limit", 120.0, "limit"),
+        ])
+
+    def test_rapl_counter_wrap_reset_and_long_gap_are_distinct(self):
+        from collector import Collector
+
+        zone = self.put("class/powercap/intel-rapl:0", name="package-0",
+                        energy_uj=95_000_000, max_energy_range_uj=100_000_000)
+        now = [20.0]
+        collector = Collector(self.sysfs, clock=lambda: now[0])
+
+        def row(at, energy):
+            now[0] = at
+            (zone / "energy_uj").write_text(str(energy))
+            return collector.snapshot()["groups"][0]["sensors"][0]
+
+        self.assertEqual(row(20, 95_000_000)["status"], "warming")
+        self.assertEqual(row(22, 5_000_000)["value"], 5.0)
+        self.assertEqual(row(24, 4_000_000)["status"], "warming")
+        self.assertEqual(row(40, 10_000_000)["status"], "warming")
+        self.assertEqual(row(42, 10_000_000)["value"], 0.0)
+
+    def test_denied_energy_keeps_power_missing_while_exposing_readable_limit(self):
+        from collector import Collector, read_int
+
+        zone = self.put("class/powercap/intel-rapl:0", name="package-0", energy_uj=70_000_000,
+                        constraint_0_power_limit_uw=95_000_000)
+        with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p == zone / "energy_uj" else read_int(p)):
+            group, = Collector(self.sysfs).snapshot()["groups"]
+        self.assertEqual([(r["value"], r["status"]) for r in group["sensors"]], [(None, "denied"), (95.0, "")])
+
+    def test_battery_prefers_direct_power_and_never_uses_advertised_ratings(self):
+        self.put("class/power_supply/BAT0", type="Battery", status="Discharging", voltage_now=12_000_000,
+                 current_now=-2_000_000, power_now=22_000_000, capacity=63)
+        self.put("class/power_supply/BAT1", type="Battery", voltage_now=12_000_000, current_now=-2_000_000)
+        self.put("class/power_supply/AC", type="Mains", online=1, voltage_max=20_000_000,
+                 current_max=3_000_000)
+        groups = {g["id"]: g["sensors"] for g in self.snapshot()["groups"]}
+        self.assertNotIn("supply:AC", groups)
+        self.assertEqual([(r["value"], r["method"]) for r in groups["supply:BAT0"] if r["kind"] == "power"],
+                         [(22.0, "reading")])
+        self.assertEqual([(r["value"], r["method"]) for r in groups["supply:BAT1"] if r["kind"] == "power"],
+                         [(24.0, "estimated")])
+
+    def test_ucsi_contract_is_not_draw_and_does_not_duplicate_hwmon(self):
+        parent = self.put("devices/mock/power_supply/ucsi-source-psy-test", type="USB", online=1,
+                          voltage_now=20_000_000, current_now=3_000_000)
+        chip = self.put("devices/mock/power_supply/ucsi-source-psy-test/hwmon3",
+                        name="ucsi_source_psy_test", in0_input=20000, curr1_input=3000)
+        self.link("class/power_supply/ucsi-source-psy-test", parent)
+        self.link("class/hwmon/hwmon3", chip)
+        supply, = self.snapshot()["groups"]
+        self.assertEqual([(r["kind"], r["value"], r["method"]) for r in supply["sensors"]],
+                         [("voltage", 20.0, "contract"), ("current", 3.0, "contract")])
+        (parent / "online").write_text("0\n")
+        supply, = self.snapshot()["groups"]
+        self.assertEqual([(r["value"], r["status"]) for r in supply["sensors"]],
+                         [(None, "offline"), (None, "offline")])
+
+    def test_pmbus_derives_only_uniquely_matched_input_or_same_output_page(self):
+        self.put("class/hwmon/hwmon8", name="pmbus", in0_input=12_000, in0_label="vin",
+                 curr1_input=2000, curr1_label="iin", power1_input=0, power1_label="pin",
+                 in1_input=1250, in1_label="vout1", curr2_input=8000, curr2_label="iout1",
+                 in2_input=1100, in2_label="vout2", curr3_input=5000, curr3_label="iout2.0",
+                 in3_input=1000, in3_label="vout3", curr4_average=10_000, curr4_label="iout3",
+                 in4_input=1100, in4_label="vout4", curr5_input=1100, curr5_label="iout4",
+                 curr6_input=1200, curr6_label="iout4")
+        self.put("class/hwmon/hwmon9", name="pmbus", curr1_input=1000, curr1_label="iout2")
+        groups = self.snapshot()["groups"]
+        self.assertEqual([(r["value"], r["method"]) for g in groups for r in g["sensors"] if r["kind"] == "power"],
+                         [(0.0, "reading"), (10.0, "estimated")])
+
+
+if __name__ == "__main__":
+    unittest.main()
