@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "typhoon.hwinfo",
   "name": "Hardware Sensors",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "TyphooN",
-  "description": "Live hardware sensors with a voltage and power breakdown.",
+  "description": "Live hardware readings in Electrical, Temperature, and All sensors views.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "SensorWidget.qml" },
   "barWidget": {

@@ -9,7 +9,7 @@ import "Model.js" as Model
 Ui.KeyboardPanel {
   id: root
 
-  property bool showAll: false
+  property string sensorView: "electrical"
   property var collapsed: Object.create(null)
   property var latest: null
   property var stats: Object.create(null)
@@ -35,7 +35,7 @@ Ui.KeyboardPanel {
   focusTarget: loadedContent
 
   function updateTable() {
-    Model.sync(telemetry, Model.table(latest, stats, collapsed, showAll, failure !== ""))
+    Model.sync(telemetry, Model.table(latest, stats, collapsed, sensorView, failure !== ""))
   }
 
   function acceptSample(line) {
@@ -56,11 +56,11 @@ Ui.KeyboardPanel {
     }
   }
 
-  function setMode(all) {
-    if (showAll === all) return
-    showAll = all
-    if (loadedContent) loadedContent.scrollToStart()
+  function selectView(view) {
+    if (sensorView === view) return
+    sensorView = view
     updateTable()
+    if (loadedContent) loadedContent.scrollToStart()
   }
 
   function fold(groupId) {
@@ -119,6 +119,19 @@ Ui.KeyboardPanel {
     verticalAlignment: Text.AlignVCenter
   }
 
+  component ViewButton: Ui.Button {
+    required property string viewKey
+    text: strings.t(viewKey)
+    foreground: root.fg
+    focusable: true
+    selected: root.sensorView === viewKey
+    Accessible.role: Accessible.PageTab
+    Accessible.name: text
+    Accessible.selected: selected
+    Accessible.onPressAction: clicked()
+    onClicked: root.selectView(viewKey)
+  }
+
   content: Ui.PanelKeyCatcher {
     id: pane
     anchors.fill: parent
@@ -148,7 +161,7 @@ Ui.KeyboardPanel {
       else list.contentY = Math.max(0, Math.min(list.contentY + dy * root.rowHeight, list.contentHeight - list.height))
     }
     onTabRequested: function(direction) {
-      var targets = [electrical, allSensors, reset].filter(function(button) { return button.enabled })
+      var targets = [electrical, temperature, allSensors, reset].filter(function(button) { return button.enabled })
       if (telemetry.count) targets.push(list)
       var index = targets.findIndex(function(target) { return target.activeFocus })
       var next = index < 0 ? (direction > 0 ? 0 : targets.length - 1)
@@ -157,8 +170,8 @@ Ui.KeyboardPanel {
       if (targets[next] === list && list.currentIndex < 0) pane.stepGroup(1)
     }
     onActivateRequested: {
-      if (electrical.activeFocus) root.setMode(false)
-      else if (allSensors.activeFocus) root.setMode(true)
+      var button = [electrical, temperature, allSensors].find(function(item) { return item.activeFocus })
+      if (button) button.clicked()
       else if (reset.activeFocus) root.resetStats()
       else if (list.activeFocus && list.currentIndex >= 0) {
         var item = telemetry.get(list.currentIndex)
@@ -167,8 +180,9 @@ Ui.KeyboardPanel {
     }
     onTextKey: function(text, modifiers) {
       if (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
-      if (text === "1") root.setMode(false)
-      else if (text === "2") root.setMode(true)
+      if (text === "1") root.selectView("electrical")
+      else if (text === "2") root.selectView("temperature")
+      else if (text === "3") root.selectView("all")
       else if (text.toLowerCase() === "r") root.resetStats()
       else if (text.toLowerCase() === "g") pane.focusGroups()
     }
@@ -194,31 +208,39 @@ Ui.KeyboardPanel {
         }
       }
 
-      RowLayout {
+      GridLayout {
+        id: toolbar
         Layout.fillWidth: true
-        spacing: Commons.Style.space(4)
-        Ui.Button {
-          id: electrical
-          text: strings.t("electrical")
-          foreground: root.fg
-          focusable: true
-          selected: !root.showAll
-          KeyNavigation.tab: allSensors
-          KeyNavigation.backtab: telemetry.count ? list : (reset.enabled ? reset : allSensors)
-          onClicked: root.setMode(false)
+        columnSpacing: Commons.Style.space(4)
+        rowSpacing: Commons.Style.space(4)
+        columns: width >= viewButtons.implicitWidth + columnSpacing + reset.implicitWidth ? 2 : 1
+
+        RowLayout {
+          id: viewButtons
+          Layout.fillWidth: true
+          spacing: toolbar.columnSpacing
+          ViewButton {
+            id: electrical
+            viewKey: "electrical"
+            KeyNavigation.tab: temperature
+            KeyNavigation.backtab: telemetry.count ? list : (reset.enabled ? reset : allSensors)
+          }
+          ViewButton {
+            id: temperature
+            viewKey: "temperature"
+            KeyNavigation.tab: allSensors
+          }
+          ViewButton {
+            id: allSensors
+            viewKey: "all"
+            KeyNavigation.tab: reset.enabled ? reset : (telemetry.count ? list : electrical)
+          }
+          Item { Layout.fillWidth: true }
         }
-        Ui.Button {
-          id: allSensors
-          text: strings.t("all")
-          foreground: root.fg
-          focusable: true
-          selected: root.showAll
-          KeyNavigation.tab: reset.enabled ? reset : (telemetry.count ? list : electrical)
-          onClicked: root.setMode(true)
-        }
-        Item { Layout.fillWidth: true }
+
         Ui.Button {
           id: reset
+          Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
           text: strings.t("reset")
           tooltipText: strings.t("resetTip")
           foreground: root.fg
@@ -404,7 +426,8 @@ Ui.KeyboardPanel {
           wrapMode: Text.WordWrap
           color: root.muted
           visible: telemetry.count === 0
-          text: strings.t(root.failure || (!root.latest ? "waiting" : (root.showAll ? "empty" : "emptyElectrical")))
+          text: strings.t(root.failure || (!root.latest ? "waiting" : root.sensorView === "all" ? "empty"
+            : root.sensorView === "temperature" ? "emptyTemperature" : "emptyElectrical"))
         }
       }
 
@@ -428,6 +451,7 @@ Ui.KeyboardPanel {
         }
         Label {
           Layout.fillWidth: true
+          visible: root.sensorView !== "temperature"
           text: strings.t("powerNote")
           wrapMode: Text.WordWrap
           color: root.muted
@@ -435,7 +459,7 @@ Ui.KeyboardPanel {
         }
         Label {
           Layout.fillWidth: true
-          visible: root.hasProfile
+          visible: root.sensorView !== "temperature" && root.hasProfile
           text: strings.t("profileNote")
           wrapMode: Text.WordWrap
           color: root.muted

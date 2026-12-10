@@ -32,28 +32,28 @@ test("validate protocol, duplicate IDs and unknown channel types", () => {
 test("only real samples participate in session statistics; zero counts", () => {
   let stats = empty;
   for (const [i, value] of [4, null, 0, 8].entries()) stats = model.sampleStats(data(value), stats, i);
-  const r = model.table(data(null), stats, empty, false, false)[1];
+  const r = model.table(data(null), stats, empty, "electrical", false)[1];
   assert.deepEqual([r.hasCurrent, r.status, r.lo, r.hi, r.mean], [false, "denied", 0, 8, 4]);
-  const reset = model.table(data(8), model.sampleStats(data(8), empty, 4), empty, false, false)[1];
+  const reset = model.table(data(8), model.sampleStats(data(8), empty, 4), empty, "electrical", false)[1];
   assert.deepEqual([reset.lo, reset.hi, reset.mean], [8, 8, 8]);
 });
 
 test("a changed source restarts statistics, and limits and contracts are not tracked", () => {
   const first = model.sampleStats(data(100), empty, 1);
   const changed = data(5, { method: "estimated", source: "vin × iin" });
-  assert.equal(model.table(changed, model.sampleStats(changed, first, 2), empty, false, false)[1].mean, 5);
+  assert.equal(model.table(changed, model.sampleStats(changed, first, 2), empty, "electrical", false)[1].mean, 5);
   for (const method of ["limit", "contract"]) {
     const d = data(100, { method });
-    assert.equal(model.table(d, model.sampleStats(d, empty, 1), empty, false, false)[1].hasStats, false);
+    assert.equal(model.table(d, model.sampleStats(d, empty, 1), empty, "electrical", false)[1].hasStats, false);
   }
 });
 
 test("a present but unreadable sensor keeps its history through a long gap", () => {
   let stats = model.sampleStats(data(5), empty, 1);
   for (let tick = 2; tick < 50; ++tick) stats = model.sampleStats(data(null), stats, tick);
-  const stopped = model.table(data(null), stats, empty, false, false)[1];
+  const stopped = model.table(data(null), stats, empty, "electrical", false)[1];
   assert.deepEqual([stopped.hasCurrent, stopped.hasStats, stopped.mean], [false, true, 5]);
-  const recovered = model.table(data(15), model.sampleStats(data(15), stats, 50), empty, false, false)[1];
+  const recovered = model.table(data(15), model.sampleStats(data(15), stats, 50), empty, "electrical", false)[1];
   assert.deepEqual([recovered.lo, recovered.hi, recovered.mean], [5, 15, 10]);
 });
 
@@ -61,12 +61,34 @@ test("collapsed groups, electrical filtering and stale-current presentation", ()
   const mixed = data(0);
   mixed.groups[0].sensors.push({ ...mixed.groups[0].sensors[0], id: "temp", kind: "temperature", value: 36 });
   const stats = model.sampleStats(mixed, empty, 1);
-  assert.equal(model.table(mixed, stats, empty, false, false).length, 2);
-  assert.equal(model.table(mixed, stats, { "group-a": true }, true, false).length, 1);
-  const stale = model.table(mixed, stats, empty, true, true);
+  assert.equal(model.table(mixed, stats, empty, "electrical", false).length, 2);
+  assert.equal(model.table(mixed, stats, { "group-a": true }, "all", false).length, 1);
+  const stale = model.table(mixed, stats, empty, "all", true);
   assert.equal(stale.length, 3);
   assert.equal(stale[1].hasStats, true);
   assert.equal(stale[1].hasCurrent, false);
+});
+
+test("temperature view shows only thermal rows and preserves their session statistics", () => {
+  const mixed = data(24);
+  const power = mixed.groups[0].sensors[0];
+  const thermal = { ...power, id: "temp1_input", label: "CPU package", kind: "temperature",
+                    source: "coretemp/temp1_input", value: 36 };
+  mixed.groups[0].sensors.push(thermal, { ...power, id: "fan1_input", label: "CPU fan", kind: "fan", value: 900 });
+  mixed.groups.push({ id: "gpu", label: "GPU", detail: "amdgpu", sensors: [{ ...power, label: "GPU power" }] });
+  mixed.groups.push({ id: "ssd", label: "SSD", detail: "nvme", sensors: [{ ...thermal, label: "Composite", value: 40 }] });
+  let stats = model.sampleStats(mixed, empty, 1);
+  thermal.value = 42;
+  stats = model.sampleStats(mixed, stats, 2);
+  const view = (mode) => model.table(mixed, stats, empty, mode, false);
+  const temperature = view("temperature");
+  assert.deepEqual(plain(temperature.map(r => r.title)), ["Board", "CPU package", "SSD", "Composite"]);
+  assert.deepEqual(plain(view("electrical").map(r => r.title)), ["Board", "Driver power", "GPU", "GPU power"]);
+  assert.deepEqual(plain(view("all").map(r => r.title)),
+                   ["Board", "Driver power", "CPU package", "CPU fan", "GPU", "GPU power", "SSD", "Composite"]);
+  const row = temperature[1];
+  assert.deepEqual([row.unit, row.places, row.reading, row.lo, row.hi, row.mean], ["°C", 1, 42, 36, 42, 39]);
+  assert.equal(model.table(data(24), stats, empty, "temperature", false).length, 0);
 });
 
 test("board estimates carry validated raw millivolts and their multiplier", () => {
@@ -75,9 +97,9 @@ test("board estimates carry validated raw millivolts and their multiplier", () =
   const snapshot = (value, extra = {}) => model.snapshot(JSON.stringify(data(value, { ...row, ...extra })));
   const ok = snapshot(2.432);
   assert.ok(ok);
-  const r = model.table(ok, empty, empty, false, false)[1];
+  const r = model.table(ok, empty, empty, "electrical", false)[1];
   assert.deepEqual([r.reading, r.rawMv, r.profileScale, r.detail], [2.432, 1216, 2, "nct6792/in0_input"]);
-  assert.equal(model.table(ok, empty, empty, false, true)[1].hasCurrent, false);
+  assert.equal(model.table(ok, empty, empty, "electrical", true)[1].hasCurrent, false);
   assert.ok(snapshot(null, { rawMv: null }));
   assert.ok(snapshot(0, { rawMv: 0 }));
   for (const [value, extra] of [[2.4, {}], [2.432, { rawMv: "1216" }], [2.432, { scale: 3 }],
@@ -94,10 +116,10 @@ test("raw input updates do not reset estimates but a scale change does", () => {
   let stats = model.sampleStats(snapshot(2.4, 1200), empty, 1);
   const next = snapshot(2.8, 1400);
   stats = model.sampleStats(next, stats, 2);
-  const r = model.table(next, stats, empty, false, false)[1];
+  const r = model.table(next, stats, empty, "electrical", false)[1];
   assert.deepEqual([r.lo, r.hi], [2.4, 2.8]);
   const rescaled = snapshot(1.4, 1400, 1);
-  const fresh = model.table(rescaled, model.sampleStats(rescaled, stats, 3), empty, false, false)[1];
+  const fresh = model.table(rescaled, model.sampleStats(rescaled, stats, 3), empty, "electrical", false)[1];
   assert.deepEqual([fresh.lo, fresh.hi], [1.4, 1.4]);
 });
 
@@ -113,7 +135,7 @@ test("updates data in place without removing identical rows", () => {
     move: (i, j) => { edits.push("move"); values.splice(j, 0, values.splice(i, 1)[0]); },
     setProperty: (i, k, v) => { edits.push(k); values[i][k] = v; },
   };
-  const tab = (v) => model.table(data(v), empty, empty, false, false);
+  const tab = (v) => model.table(data(v), empty, empty, "electrical", false);
   model.sync(list, tab(2));
   const row = list.get(1);
   edits.length = 0;
@@ -125,7 +147,7 @@ test("updates data in place without removing identical rows", () => {
 test("keeps markup-shaped labels only as data and renders owned hardware text as plain text", () => {
   const payload = '<img src="https://example.invalid/tracker">';
   const d = data(1, { label: payload });
-  assert.equal(model.table(model.snapshot(JSON.stringify(d)), empty, empty, true, false)[1].title, payload);
+  assert.equal(model.table(model.snapshot(JSON.stringify(d)), empty, empty, "all", false)[1].title, payload);
   const qml = fs.readFileSync(path.join(__dirname, "../SensorPanel.qml"), "utf8");
   assert.match(qml, /component Label: Text\s*\{\s*textFormat: Text\.PlainText/);
   assert.equal((qml.match(/\bText\s*\{/g) || []).length, 1);

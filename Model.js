@@ -91,11 +91,13 @@ function sampleStats(data, previous, tick) {
   return output
 }
 
-function table(data, stats, collapsed, all, stale) {
+function table(data, stats, collapsed, view, stale) {
   var rows = []
   if (!data) return rows
   data.groups.forEach(function(group) {
-    var sensors = all ? group.sensors : group.sensors.filter(function(row) { return electrical.indexOf(row.kind) >= 0 })
+    var sensors = view === "all" ? group.sensors : group.sensors.filter(function(row) {
+      return view === "temperature" ? row.kind === "temperature" : electrical.indexOf(row.kind) >= 0
+    })
     if (!sensors.length) return
     var folded = collapsed[group.id] === true
     rows.push({ rowId: JSON.stringify([group.id]), groupId: group.id, isGroup: true, folded: folded,
