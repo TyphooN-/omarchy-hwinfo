@@ -1,6 +1,6 @@
 # Maintainer: TyphooN
 pkgname=omarchy-hwinfo-rapl
-pkgver=1.4.0
+pkgver=1.5.0
 pkgrel=1
 pkgdesc='Confined system sampler for Omarchy Hardware Sensors CPU package power'
 arch=('x86_64')

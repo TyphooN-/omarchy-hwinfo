@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "typhoon.hwinfo",
   "name": "Hardware Sensors",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "TyphooN",
-  "description": "Live hardware readings in Electrical, Temperature, and All sensors views.",
+  "description": "Live hardware sensors and read-only memory module details.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "SensorWidget.qml" },
   "barWidget": {

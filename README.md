@@ -2,19 +2,26 @@
 
 `typhoon.hwinfo` is an Omarchy bar plugin inspired by HWiNFO64’s Sensors window. Click the chip icon, or run `omarchy-shell shell summon typhoon.hwinfo`.
 
-| View | Key | Sensors |
+| View | Key | Shows |
 | --- | --- | --- |
-| **Electrical** (default) | `1` | Watts, volts, amps, voltage requests and configured power limits |
+| **Electrical** (default) | `1` | Watts, volts, amps, voltage requests, configured power limits and CPU frequencies |
 | **Temperature** | `2` | Temperature readings only, grouped by device |
 | **All sensors** | `3` | Every exposed reading, including fans and clocks |
+| **Modules** | `4` | Memory slots, part numbers, configured speed, and readable SPD profiles |
 
 **Current / Min / Max / Avg** share one set of samples across views. `R` resets the statistics; `Esc` closes the panel. Click a group heading to collapse it, or use `G` to focus the table and `↑`/`↓` and `Enter` to navigate. The collector refreshes about every 1.5 seconds while the panel is open.
 
-The panel grows to fit the visible rows, up to the available height of the monitor it opens on. The table scrolls when the rows no longer fit; the tabs and column headers stay visible.
+Click **Compact** or **Expand** (or press `S`) to switch sizes without changing the selected view, collapsed groups, or statistics. Expanded is the default and grows to fit the rows up to the monitor's available height. Compact limits the panel's width and height. In both sizes, the table scrolls when needed while the controls and column headers stay visible.
 
 On systems with one confirmed CPU package, its power, limits, CPU voltages and temperatures share one collapsible device heading, like the GPU sections. The same heading is used in each view that has matching rows. When Linux cannot establish a single package, CPU sensor sources stay separate rather than assigning a reading to the wrong socket.
 
+**All sensors** shows the CPU frequency in MHz on the matching core’s temperature row when Linux identifies an unambiguous match on a single-die `coretemp` device. Otherwise, CPU frequencies keep their own rows. **Electrical** shows the clocks in the CPU section with current, minimum, maximum, and average readings. **Temperature** shows no clocks.
+
 **Memory / DIMMs** groups system-memory readings identified by driver labels, a board profile, or a DIMM thermal driver. Electrical shows shared DRAM rails. Temperature shows memory temperatures, including module sensors exposed by [`jc42`](https://docs.kernel.org/hwmon/jc42.html) and [`spd5118`](https://docs.kernel.org/hwmon/spd5118.html). All sensors can show both. An I²C device address distinguishes module sensors when available; it is not a motherboard slot number. Unmapped board channels and GPU memory stay with their original devices. The widget does not scan the memory bus or infer per-stick voltage or wattage from a shared rail.
+
+**Modules** reads the SMBIOS memory-device properties that systemd's udev already exposes to the desktop user. It shows each reported populated slot's capacity, manufacturer, part number, ranks, and configured and maximum speeds where the firmware supplies them. A supported G.Skill part-number match is labeled as such if the firmware doesn't supply a manufacturer. The DDR clock equivalent is half the firmware-configured transfer rate, not a live clock reading.
+
+The same view can read the JEDEC base timings from already-bound DDR4 `ee1004` and DDR5 `spd5118` devices, and DDR4 XMP 2.0 profiles when present. SPD records are listed by I²C address, separately from firmware slots. Stored CL–tRCD–tRP–tRAS timings and profile voltage are **not** the controller's current settings. Active timings, XMP 3.0 and EXPO are not decoded. Missing firmware or unreadable SPD is reported as unavailable. The view needs no sudo, never exports serial numbers, and cannot change memory settings.
 
 ## Install
 
@@ -40,6 +47,7 @@ See [CPU package power](docs/cpu-package-power.md) for the sampler's permission 
 | Source | Entries shown | Interpretation |
 | --- | --- | --- |
 | Linux `hwmon` | Power, voltages, current, temperatures, fan RPM, clocks and humidity | Instantaneous power is preferred when reported; otherwise the driver’s average is labeled. Configured caps are separate rows, not draw. GPUs retain their PCI address even when model names match. |
+| Linux [CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html) | CPU frequencies | Prefers the hardware reading. **Scaling** is the driver-reported fallback, which may be the last requested rate. **Shared** means one CPUFreq policy supplies the reading for more than one physical core, not that each was measured independently. |
 | Intel/AMD `powercap` | Available package and subdomain readings and power limits | For energy-only counters, watts are the change in joules divided by elapsed time. Protected package counters use the installed sampler when available; those readings are labeled **RAPL service average**. Package and subdomain readings can overlap. |
 | AMD Navi 21 firmware | SoC and memory VID for supported `gpu_metrics` v1.3 tables; GFX VID when core voltage is unavailable | These are voltage requests reported by the firmware, not independent multimeter measurements. One PPT reading does not imply separate per-rail power sensors or wall power. |
 | Motherboard `hwmon` | Named channels and unknown electrical inputs | Fixed Nuvoton supply pins can be named from the driver’s pin mapping. `inN` rows without driver labels or explicit mappings are not identified PSU rails; a voltage divider can make their raw value different from the rail voltage. |
@@ -57,7 +65,7 @@ References: [Linux hwmon ABI](https://docs.kernel.org/hwmon/sysfs-interface.html
 
 ## Development
 
-Read a JSON snapshot with `/usr/bin/python3 -IB collector.py`, or add `--stream` to see successive samples and eligible powercap deltas. The collector reads local Linux interfaces and makes no network requests.
+Read a JSON snapshot with `/usr/bin/python3 -IB collector.py`, or add `--stream` to see successive samples and eligible powercap deltas. Run `/usr/bin/python3 -IB collector.py --memory` for the one-shot module inventory. The collector reads local Linux interfaces and makes no network requests.
 
 Run the Python and Node.js test suites and validate the widget with:
 

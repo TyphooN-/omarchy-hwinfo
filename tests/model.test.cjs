@@ -111,6 +111,55 @@ test("temperature view shows only thermal rows and preserves their session stati
   assert.equal(model.table(data(24), stats, empty, "temperature", false).length, 0);
 });
 
+test("CPU frequency shares the matching All row and has statistics in Electrical", () => {
+  const mixed = data(24);
+  const group = mixed.groups[0];
+  group.kind = "cpu";
+  const base = group.sensors[0];
+  const core = { ...base, id: "temp2_input", label: "Core 8", kind: "temperature", value: 42 };
+  const clock = { ...base, id: "cpufreq:0:0:8", label: "Core 8 frequency", kind: "cpu_clock", value: 3456,
+                  source: "cpufreq/policy0/scaling_cur_freq", method: "scaling_clock", coreTempId: core.id,
+                  sharedPolicy: true };
+  const unpaired = { ...clock, id: "cpufreq:0:0:9", label: "Core 9 frequency", coreTempId: "not-in-this-group" };
+  const otherClock = { ...base, id: "freq1_input", label: "GPU clock", kind: "clock", value: 875 };
+  group.sensors.push(core, clock, unpaired);
+  mixed.groups.push({ id: "other", kind: "gpu", label: "GPU", detail: "mock", sensors: [otherClock] });
+
+  assert.ok(model.snapshot(JSON.stringify(mixed)));
+  let stats = model.sampleStats(mixed, empty, 1);
+  clock.value = 3567;
+  stats = model.sampleStats(mixed, stats, 2);
+  const view = (mode, stale = false) => model.table(mixed, stats, empty, mode, stale);
+  const all = view("all");
+  assert.deepEqual(plain(all.map(r => r.title)), ["Board", "Driver power", "Core 8", "Core 9 frequency", "GPU", "GPU clock"]);
+  assert.deepEqual([all[2].reading, all[2].unit, all[2].hasPairedClock, all[2].pairedMHz], [42, "°C", true, 3567]);
+  assert.deepEqual([all[2].clockMethod, all[2].clockSource, all[2].sharedClock], [clock.method, clock.source, true]);
+  assert.equal(view("all", true)[2].pairedMHz, -1);
+  clock.value = null;
+  assert.equal(view("all")[2].pairedMHz, -1);
+  clock.value = 3567;
+
+  const electrical = view("electrical");
+  assert.deepEqual(plain(electrical.map(r => r.title)), ["Board", "Driver power", "Core 8 frequency", "Core 9 frequency"]);
+  assert.deepEqual([electrical[2].unit, electrical[2].reading, electrical[2].lo, electrical[2].hi], ["MHz", 3567, 3456, 3567]);
+  assert.equal(electrical[2].sharedClock, true);
+  const temperature = view("temperature");
+  assert.deepEqual(plain(temperature.map(r => r.title)), ["Board", "Core 8"]);
+  assert.equal(temperature[1].hasPairedClock, false);
+  assert.equal(temperature[1].sharedClock, false);
+});
+
+test("a malformed shared policy is rejected and changing scope resets clock statistics", () => {
+  const wire = (d) => model.snapshot(JSON.stringify(d));
+  assert.equal(wire(data(3000, { kind: "cpu_clock", sharedPolicy: "yes" })), null);
+  assert.equal(wire(data(25, { kind: "temperature", sharedPolicy: true })), null);
+  const one = wire(data(3000, { kind: "cpu_clock", method: "scaling_clock", sharedPolicy: false }));
+  const shared = wire(data(2400, { kind: "cpu_clock", method: "scaling_clock", sharedPolicy: true }));
+  const stats = model.sampleStats(shared, model.sampleStats(one, empty, 1), 2);
+  const clock = model.table(shared, stats, empty, "electrical", false)[1];
+  assert.deepEqual([clock.reading, clock.lo, clock.hi, clock.mean], [2400, 2400, 2400, 2400]);
+});
+
 test("board estimates carry validated raw millivolts and their multiplier", () => {
   const row = { kind: "voltage", label: "VCCIN", method: "hwinfo_profile", source: "nct6792/in0_input",
                 rawMv: 1216, scale: 2 };
@@ -172,4 +221,44 @@ test("keeps markup-shaped labels only as data and renders owned hardware text as
   assert.match(qml, /component Label: Text\s*\{\s*textFormat: Text\.PlainText/);
   assert.equal((qml.match(/\bText\s*\{/g) || []).length, 1);
   assert.doesNotMatch(qml, /tooltipText:.*(?:title|detail|source|entry\.)/);
+});
+
+const dimm = { slot: "DIMM_A1", bank: "NODE 1", sizeMiB: 16384, type: "DDR4", form: "DIMM", ranks: 2,
+               maxMts: 3466, configuredMts: 2495, configuredMv: null, manufacturer: "G.Skill",
+               manufacturerSource: "part_number", part: "F4-3600C16-16GTZNC" };
+const eeprom = { address: "3-0050", type: "DDR4", manufacturer: "Micron", part: "EX-3200-SPD",
+                 profiles: [{ kind: "xmp", number: 1, rate: 3200, cycles: [16, 18, 18, 36], mv: 1350 },
+                            { kind: "jedec", number: 0, rate: 3200, cycles: [22, 22, 22, 52], mv: 1200 }] };
+const inventory = (memory, version = 1) => JSON.stringify({ version, memory });
+
+test("memory details are validated strictly and never carry unexpected fields", () => {
+  const good = { firmware: true, modules: [dimm, { ...dimm, slot: "DIMM_B1", configuredMv: 1350,
+                 manufacturer: "", manufacturerSource: "", ranks: null }], spd: [eeprom], spdUnreadable: 1 };
+  assert.deepEqual(plain(model.memory(inventory(good))), good);
+  const profile = eeprom.profiles[0];
+  for (const bad of [
+    { ...good, modules: [{ ...dimm, sizeMiB: 0 }] },
+    { ...good, modules: [{ ...dimm, manufacturerSource: "guess" }] },
+    { ...good, modules: [{ ...dimm, manufacturer: "", manufacturerSource: "firmware" }] },
+    { ...good, modules: [{ ...dimm, manufacturer: "G.Skill", manufacturerSource: "" }] },
+    { ...good, modules: [{ ...dimm, configuredMv: 3 }] },
+    { ...good, modules: [{ ...dimm, serial: "SERIAL" }] },
+    { ...good, modules: new Array(65).fill(dimm) },
+    { ...good, spd: [{ ...eeprom, address: "../x" }] },
+    { ...good, spd: [{ ...eeprom, profiles: [{ ...profile, cycles: [16, 18, 18] }] }] },
+    { ...good, spd: [{ ...eeprom, profiles: [{ ...profile, kind: "expo" }] }] },
+    { ...good, spdUnreadable: -1 },
+    { ...good, extra: true },
+  ]) assert.equal(model.memory(inventory(bad)), null, JSON.stringify(bad).slice(0, 160));
+  assert.equal(model.memory("{"), null);
+  assert.equal(model.memory(inventory(good, 2)), null);
+});
+
+test("modules view has no sensor rows and summarizes the inventory", () => {
+  assert.deepEqual(plain(model.table(data(2), empty, empty, "modules", false)), []);
+  const same = { firmware: true, modules: [dimm, { ...dimm, slot: "DIMM_A2", sizeMiB: 8192 }], spd: [], spdUnreadable: 0 };
+  assert.deepEqual(plain(model.memorySummary(same)), { count: 2, mib: 24576, type: "DDR4", configuredMts: 2495 });
+  const mixed = { ...same, modules: [dimm, { ...dimm, type: "DDR5", configuredMts: 4800 }] };
+  assert.deepEqual(plain(model.memorySummary(mixed)), { count: 2, mib: 32768, type: "", configuredMts: 0 });
+  assert.equal(model.timings(eeprom.profiles[0]), "16-18-18-36");
 });

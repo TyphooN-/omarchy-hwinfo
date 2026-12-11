@@ -10,17 +10,23 @@ Ui.KeyboardPanel {
   id: root
 
   property string sensorView: "electrical"
+  property bool compactSize: false
   property var collapsed: Object.create(null)
   property var latest: null
   property var stats: Object.create(null)
   property int tick: 0
   property string failure: ""
+  property var memoryData: null
+  property bool memoryRequested: false
+  property bool memoryFailed: false
 
   readonly property color fg: Commons.Color.popups.text
   readonly property color muted: Qt.alpha(fg, 0.72)
   readonly property int cellWidth: Math.min(Commons.Style.space(84), Math.floor(contentWidth * 0.125))
   readonly property int rowHeight: Math.max(Commons.Style.space(38), Commons.Style.font.body + Commons.Style.font.caption + 8)
   readonly property bool compact: cellWidth < Commons.Style.space(65)
+  readonly property bool showModules: sensorView === "modules"
+  readonly property var memoryTotals: memoryData ? Model.memorySummary(memoryData) : null
   readonly property bool hasProfile: latest !== null && latest.groups.some(function(group) {
     return group.sensors.some(function(row) { return row.method === "hwinfo_profile" })
   })
@@ -30,9 +36,28 @@ Ui.KeyboardPanel {
   }
 
   padding: Commons.Style.space(14)
-  contentWidth: fittedContentWidth(Commons.Style.space(678))
-  contentHeight: fittedContentHeight(loadedContentHeight)
+  contentWidth: fittedContentWidth(Commons.Style.space(compactSize ? 456 : 678))
+  contentHeight: fittedContentHeight(loadedContentHeight, compactSize ? Commons.Style.space(460) : 0)
   focusTarget: loadedContent
+
+  function toggleSize() { compactSize = !compactSize }
+
+  function requestMemory() {
+    if (!open || !showModules || memoryRequested || memoryFailed) return
+    if (collectorPath) memoryRequested = true
+    else memoryFailed = true
+  }
+
+  function memorySize(mib) {
+    return mib >= 1024 ? strings.t("memoryGiB").arg(Commons.I18n.formatNumber(mib / 1024, mib % 1024 ? 2 : 0))
+      : strings.t("memoryMiB").arg(Commons.I18n.formatNumber(mib, 0))
+  }
+
+  function memoryRate(mts) {
+    return mts ? strings.t("memoryMts").arg(Commons.I18n.formatNumber(mts, 0)) : strings.t("memoryUnavailable")
+  }
+
+  onShowModulesChanged: requestMemory()
 
   function updateTable() {
     Model.sync(telemetry, Model.table(latest, stats, collapsed, sensorView, failure !== ""))
@@ -82,10 +107,14 @@ Ui.KeyboardPanel {
       latest = null
       stats = Object.create(null)
       tick = 0
+      memoryData = null
+      memoryFailed = false
       updateTable()
       watchdog.restart()
+      requestMemory()
     } else {
       watchdog.stop()
+      memoryRequested = false
     }
   }
 
@@ -110,6 +139,21 @@ Ui.KeyboardPanel {
     onTriggered: root.fail("stalled")
   }
 
+  // Read inventory once on demand, independently of the live stream.
+  property QtObject memoryJob: Loader {
+    active: root.open && root.memoryRequested
+    sourceComponent: Process {
+      command: ["/usr/bin/timeout", "--kill-after=1s", "6s", "/usr/bin/python3", "-IB", root.collectorPath, "--memory"]
+      running: true
+      stdout: StdioCollector { id: inventory; waitForEnd: true }
+      onExited: function(code) {
+        if (!root.open) return
+        root.memoryData = code === 0 ? Model.memory(inventory.text.trim()) : null
+        root.memoryFailed = !root.memoryData
+      }
+    }
+  }
+
   component Label: Text {
     textFormat: Text.PlainText
     color: root.fg
@@ -132,6 +176,27 @@ Ui.KeyboardPanel {
     onClicked: root.selectView(viewKey)
   }
 
+  component MemoryLabel: Label {
+    Layout.fillWidth: true
+    wrapMode: Text.Wrap
+    color: root.muted
+  }
+
+  component MemoryBand: Rectangle {
+    property alias text: caption.text
+    Layout.fillWidth: true
+    implicitHeight: caption.implicitHeight + Commons.Style.space(10)
+    color: Qt.alpha(root.fg, 0.065)
+    Label {
+      id: caption
+      anchors.fill: parent
+      anchors.leftMargin: Commons.Style.space(8)
+      anchors.rightMargin: Commons.Style.space(8)
+      font.bold: true
+      wrapMode: Text.Wrap
+    }
+  }
+
   content: Ui.PanelKeyCatcher {
     id: pane
     anchors.fill: parent
@@ -140,6 +205,7 @@ Ui.KeyboardPanel {
     function scrollToStart() {
       list.currentIndex = -1
       list.positionViewAtBeginning()
+      moduleList.contentY = 0
     }
     function stepGroup(direction) {
       var index = list.currentIndex
@@ -152,19 +218,29 @@ Ui.KeyboardPanel {
       }
     }
     function focusGroups() {
+      if (root.showModules) {
+        moduleList.forceActiveFocus(Qt.ShortcutFocusReason)
+        return
+      }
       if (!telemetry.count) return
       list.forceActiveFocus(Qt.ShortcutFocusReason)
       if (list.currentIndex < 0) pane.stepGroup(1)
     }
+    function toolbarButtons() {
+      return [electrical, temperature, allSensors, modules, sizeButton, reset].filter(function(button) { return button.enabled })
+    }
     onCloseRequested: root.close()
     onMoveRequested: function(dx, dy) {
       if (!dy) return
-      if (list.activeFocus) pane.stepGroup(dy)
+      if (root.showModules) moduleList.contentY = Math.max(0,
+        Math.min(moduleList.contentY + dy * root.rowHeight, moduleList.contentHeight - moduleList.height))
+      else if (list.activeFocus) pane.stepGroup(dy)
       else list.contentY = Math.max(0, Math.min(list.contentY + dy * root.rowHeight, list.contentHeight - list.height))
     }
     onTabRequested: function(direction) {
-      var targets = [electrical, temperature, allSensors, reset].filter(function(button) { return button.enabled })
-      if (telemetry.count) targets.push(list)
+      var targets = pane.toolbarButtons()
+      if (root.showModules) targets.push(moduleList)
+      else if (telemetry.count) targets.push(list)
       var index = targets.findIndex(function(target) { return target.activeFocus })
       var next = index < 0 ? (direction > 0 ? 0 : targets.length - 1)
                            : (index + direction + targets.length) % targets.length
@@ -172,9 +248,8 @@ Ui.KeyboardPanel {
       if (targets[next] === list && list.currentIndex < 0) pane.stepGroup(1)
     }
     onActivateRequested: {
-      var button = [electrical, temperature, allSensors].find(function(item) { return item.activeFocus })
+      var button = pane.toolbarButtons().find(function(item) { return item.activeFocus })
       if (button) button.clicked()
-      else if (reset.activeFocus) root.resetStats()
       else if (list.activeFocus && list.currentIndex >= 0) {
         var item = telemetry.get(list.currentIndex)
         if (item && item.isGroup) root.fold(item.groupId)
@@ -185,7 +260,9 @@ Ui.KeyboardPanel {
       if (text === "1") root.selectView("electrical")
       else if (text === "2") root.selectView("temperature")
       else if (text === "3") root.selectView("all")
-      else if (text.toLowerCase() === "r") root.resetStats()
+      else if (text === "4") root.selectView("modules")
+      else if (text.toLowerCase() === "s") root.toggleSize()
+      else if (!root.showModules && text.toLowerCase() === "r") root.resetStats()
       else if (text.toLowerCase() === "g") pane.focusGroups()
     }
 
@@ -204,51 +281,60 @@ Ui.KeyboardPanel {
           font.bold: true
         }
         Label {
-          text: strings.t("subtitle")
+          text: strings.t(root.showModules ? "modulesSubtitle" : "subtitle")
           Layout.fillWidth: true
           color: root.muted
           font.pixelSize: Commons.Style.font.caption
         }
       }
 
-      GridLayout {
-        id: toolbar
+      Flow {
         Layout.fillWidth: true
-        columnSpacing: Commons.Style.space(4)
-        rowSpacing: Commons.Style.space(4)
-        columns: width >= viewButtons.implicitWidth + columnSpacing + reset.implicitWidth ? 2 : 1
-
-        RowLayout {
-          id: viewButtons
-          Layout.fillWidth: true
-          spacing: toolbar.columnSpacing
-          ViewButton {
-            id: electrical
-            viewKey: "electrical"
-            KeyNavigation.tab: temperature
-            KeyNavigation.backtab: telemetry.count ? list : (reset.enabled ? reset : allSensors)
-          }
-          ViewButton {
-            id: temperature
-            viewKey: "temperature"
-            KeyNavigation.tab: allSensors
-          }
-          ViewButton {
-            id: allSensors
-            viewKey: "all"
-            KeyNavigation.tab: reset.enabled ? reset : (telemetry.count ? list : electrical)
-          }
-          Item { Layout.fillWidth: true }
+        Layout.minimumWidth: 0
+        spacing: Commons.Style.space(4)
+        ViewButton {
+          id: electrical
+          viewKey: "electrical"
+          KeyNavigation.tab: temperature
+          KeyNavigation.backtab: root.showModules ? moduleList : (telemetry.count ? list : (reset.enabled ? reset : sizeButton))
         }
-
+        ViewButton {
+          id: temperature
+          viewKey: "temperature"
+          KeyNavigation.tab: allSensors
+        }
+        ViewButton {
+          id: allSensors
+          viewKey: "all"
+          KeyNavigation.tab: modules
+        }
+        ViewButton {
+          id: modules
+          viewKey: "modules"
+          KeyNavigation.tab: sizeButton
+        }
+        Ui.Button {
+          id: sizeButton
+          text: strings.t(root.compactSize ? "expandPanel" : "compactPanel")
+          tooltipText: strings.t(root.compactSize ? "expandPanelTip" : "compactPanelTip")
+          foreground: root.fg
+          focusable: true
+          bordered: true
+          Accessible.role: Accessible.Button
+          Accessible.name: text
+          Accessible.description: tooltipText
+          Accessible.onPressAction: clicked()
+          KeyNavigation.tab: root.showModules ? moduleList : (reset.enabled ? reset : (telemetry.count ? list : electrical))
+          onClicked: root.toggleSize()
+        }
         Ui.Button {
           id: reset
-          Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
           text: strings.t("reset")
           tooltipText: strings.t("resetTip")
           foreground: root.fg
           focusable: true
-          enabled: root.latest !== null && !root.failure
+          visible: !root.showModules
+          enabled: visible && root.latest !== null && !root.failure
           opacity: enabled ? 1 : 0.5
           bordered: true
           KeyNavigation.tab: telemetry.count ? list : electrical
@@ -259,6 +345,7 @@ Ui.KeyboardPanel {
       Rectangle {
         Layout.fillWidth: true
         Layout.preferredHeight: Math.max(Commons.Style.space(26), Commons.Style.font.caption + 8)
+        visible: !root.showModules
         color: Qt.alpha(root.fg, 0.065)
         RowLayout {
           anchors.fill: parent
@@ -290,6 +377,7 @@ Ui.KeyboardPanel {
       Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
+        visible: !root.showModules
         // Rows all have the same height. Size to their full count rather than
         // the ListView's current viewport so only overflow needs scrolling.
         Layout.preferredHeight: telemetry.count > 0 ? telemetry.count * root.rowHeight
@@ -297,6 +385,7 @@ Ui.KeyboardPanel {
 
         ListView {
           id: list
+          readonly property bool mirrored: LayoutMirroring.enabled
           anchors.fill: parent
           clip: true
           model: telemetry
@@ -304,12 +393,15 @@ Ui.KeyboardPanel {
           keyNavigationEnabled: false
           activeFocusOnTab: telemetry.count > 0
           KeyNavigation.tab: electrical
-          KeyNavigation.backtab: reset.enabled ? reset : allSensors
+          KeyNavigation.backtab: reset.enabled ? reset : sizeButton
           currentIndex: -1
           boundsBehavior: Flickable.StopAtBounds
           onActiveFocusChanged: if (activeFocus && currentIndex < 0) pane.stepGroup(1)
           Controls.ScrollBar.vertical: Controls.ScrollBar {
-            policy: Controls.ScrollBar.AsNeeded
+            // Qt docks an attached bar using its implicit width, so set the edge
+            // for the custom width. The custom thumb has no auto-hide state.
+            x: list.mirrored ? 0 : list.width - width
+            policy: list.contentHeight > list.height + 0.5 ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
             width: Commons.Style.space(7)
             contentItem: Rectangle { radius: width / 2; color: Qt.alpha(root.fg, 0.35) }
           }
@@ -329,6 +421,11 @@ Ui.KeyboardPanel {
             required property int count
             required property bool hasCurrent
             required property bool hasStats
+            required property bool hasPairedClock
+            required property real pairedMHz
+            required property string clockMethod
+            required property string clockSource
+            required property bool sharedClock
             required property real reading
             required property int rawMv
             required property int profileScale
@@ -340,6 +437,11 @@ Ui.KeyboardPanel {
             height: root.rowHeight
             readonly property bool groupFocused: isGroup && list.activeFocus && index === list.currentIndex
             readonly property bool profiled: method === "hwinfo_profile"
+            readonly property string clockCaption: !hasPairedClock ? "" : pairedMHz < 0 ? strings.t("clockUnavailable")
+              : strings.t(sharedClock ? (clockMethod === "scaling_clock" ? "clockSharedScaling" : "clockShared")
+                : (clockMethod === "scaling_clock" ? "clockScaling" : "clockMHz")).arg(Commons.I18n.formatNumber(pairedMHz, 0))
+            readonly property string methodCaption: sharedClock ? strings.t(method === "scaling_clock" ? "sharedScaling" : "sharedPolicy")
+              : strings.t(root.compact && method === "scaling_clock" ? "scalingShort" : "methods." + method)
             readonly property string profileInput: profiled && rawMv >= 0
               ? strings.t("profileInput").arg(Commons.I18n.formatNumber(rawMv / 1000, 3))
                                          .arg(Commons.I18n.formatNumber(profileScale, 0)) : ""
@@ -351,8 +453,9 @@ Ui.KeyboardPanel {
             Accessible.role: isGroup ? Accessible.Button : Accessible.StaticText
             Accessible.name: isGroup ? title : title + (hasCurrent ? ": " + formatValue(reading, false) : ": —")
             Accessible.description: isGroup ? detail
-              : [strings.t("methods." + method), status ? strings.t("status." + status) : "",
-                 profileInput, detail].filter(Boolean).join(" · ")
+              : [hasPairedClock ? strings.t("methods." + method) : methodCaption,
+                 status ? strings.t("status." + status) : "", profileInput, detail,
+                 clockCaption, clockSource].filter(Boolean).join(" · ")
             Accessible.onPressAction: if (isGroup) root.fold(groupId)
 
             function formatValue(value, compact) {
@@ -386,9 +489,9 @@ Ui.KeyboardPanel {
                   text: entry.isGroup ? entry.detail : entry.profiled ? [
                     strings.t(entry.status ? "status." + entry.status : (root.compact ? "profileCompact" : "methods.hwinfo_profile")),
                     entry.profileInput
-                  ].filter(Boolean).join(" · ") : [
+                  ].filter(Boolean).join(" · ") : entry.hasPairedClock ? entry.clockCaption : [
                     entry.status ? strings.t("status." + (root.compact && entry.status === "sampler_unavailable"
-                      ? "sampler_unavailable_short" : entry.status)) : strings.t("methods." + entry.method),
+                      ? "sampler_unavailable_short" : entry.status)) : entry.methodCaption,
                     root.compact ? entry.unit : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
                   ].filter(Boolean).join(" · ")
                   font.pixelSize: Commons.Style.font.caption
@@ -440,7 +543,140 @@ Ui.KeyboardPanel {
         }
       }
 
+      Flickable {
+        id: moduleList
+        objectName: "moduleDetails"
+        readonly property bool mirrored: LayoutMirroring.enabled
+        visible: root.showModules
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.preferredHeight: moduleRows.implicitHeight
+        contentWidth: width
+        contentHeight: moduleRows.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        activeFocusOnTab: root.showModules
+        KeyNavigation.tab: electrical
+        KeyNavigation.backtab: sizeButton
+        Accessible.role: Accessible.Pane
+        Accessible.name: strings.t("modules")
+        Controls.ScrollBar.vertical: Controls.ScrollBar {
+          // Same docking and overflow-only visibility as the sensor table.
+          x: moduleList.mirrored ? 0 : moduleList.width - width
+          policy: moduleList.contentHeight > moduleList.height + 0.5 ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
+          width: Commons.Style.space(7)
+          contentItem: Rectangle { radius: width / 2; color: Qt.alpha(root.fg, 0.35) }
+        }
+
+        ColumnLayout {
+          id: moduleRows
+          x: moduleList.mirrored ? Commons.Style.space(10) : 0
+          width: Math.max(0, moduleList.width - Commons.Style.space(10))
+          spacing: Commons.Style.space(6)
+          MemoryLabel {
+            visible: !root.memoryData
+            text: strings.t(root.memoryFailed ? "memoryFailed" : "memoryLoading")
+          }
+          MemoryLabel {
+            visible: !!root.memoryData && !root.memoryTotals.count
+            text: strings.t(root.memoryData && root.memoryData.firmware ? "memoryNoModules" : "memoryNoFirmware")
+          }
+          MemoryLabel {
+            visible: !!root.memoryTotals && root.memoryTotals.count > 0
+            text: root.memoryTotals ? strings.t("memoryTotal").arg(Commons.I18n.formatNumber(root.memoryTotals.count, 0))
+              .arg(root.memorySize(root.memoryTotals.mib)) : ""
+            color: root.fg
+            font.bold: true
+          }
+          MemoryLabel {
+            visible: !!root.memoryTotals && root.memoryTotals.configuredMts > 0
+            text: root.memoryTotals ? strings.t("memoryConfiguredSpeed").arg(root.memoryRate(root.memoryTotals.configuredMts)) : ""
+          }
+          MemoryLabel {
+            visible: !!root.memoryTotals && root.memoryTotals.configuredMts > 0 && /^DDR[2-5]?$/.test(root.memoryTotals.type)
+            text: root.memoryTotals ? strings.t("memoryClock").arg(Commons.I18n.formatNumber(root.memoryTotals.configuredMts / 2, 1)) : ""
+          }
+          MemoryLabel { text: strings.t("memoryActiveTimings") }
+
+          Repeater {
+            model: root.memoryData ? root.memoryData.modules : []
+            ColumnLayout {
+              required property var modelData
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(3)
+              MemoryBand { text: [modelData.slot, root.memorySize(modelData.sizeMiB)].join(" · ") }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                text: [modelData.type, modelData.form, modelData.bank,
+                  modelData.ranks ? strings.t("memoryRanks").arg(Commons.I18n.formatNumber(modelData.ranks, 0)) : ""].filter(Boolean).join(" · ")
+                visible: text !== ""
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                text: strings.t("memoryPart").arg(modelData.part || strings.t("memoryUnavailable"))
+                color: root.fg
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                text: strings.t(modelData.manufacturerSource === "part_number" ? "memoryMakerMatch" : "memoryMaker")
+                  .arg(modelData.manufacturer || strings.t("memoryUnavailable"))
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                text: [strings.t("memorySlotConfigured").arg(root.memoryRate(modelData.configuredMts)),
+                  strings.t("memorySlotMax").arg(root.memoryRate(modelData.maxMts)), modelData.configuredMv
+                    ? strings.t("memorySlotVoltage").arg(Commons.I18n.formatNumber(modelData.configuredMv / 1000, 3)) : ""
+                ].filter(Boolean).join(" · ")
+              }
+            }
+          }
+
+          MemoryBand { visible: !!root.memoryData; text: strings.t("memorySPD") }
+          MemoryLabel {
+            visible: !!root.memoryData && !root.memoryData.spd.some(function(d) { return d.profiles.length })
+            text: strings.t("memoryNoProfiles")
+          }
+          MemoryLabel {
+            visible: !!root.memoryData && root.memoryData.spdUnreadable > 0
+            text: strings.t("memoryUnreadableSPD")
+          }
+          MemoryLabel {
+            visible: !!root.memoryData && root.memoryData.spd.length > 0
+            text: strings.t("memorySPDNote")
+            font.pixelSize: Commons.Style.font.caption
+          }
+          Repeater {
+            model: root.memoryData ? root.memoryData.spd : []
+            ColumnLayout {
+              id: spdDevice
+              required property var modelData
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(3)
+              MemoryLabel {
+                text: strings.t("memorySPDDevice").arg(spdDevice.modelData.address)
+                color: root.fg
+                font.bold: true
+              }
+              MemoryLabel {
+                text: [spdDevice.modelData.type, spdDevice.modelData.manufacturer, spdDevice.modelData.part].filter(Boolean).join(" · ")
+              }
+              Repeater {
+                model: spdDevice.modelData.profiles
+                MemoryLabel {
+                  required property var modelData
+                  Layout.leftMargin: Commons.Style.space(8)
+                  text: (modelData.kind === "xmp" ? strings.t("memoryXmp").arg(Commons.I18n.formatNumber(modelData.number, 0))
+                    : strings.t("memoryJedec")) + ": " + root.memoryRate(modelData.rate) + " · " + Model.timings(modelData)
+                    + " · " + strings.t("memoryVolts").arg(Commons.I18n.formatNumber(modelData.mv / 1000, 3))
+                }
+              }
+            }
+          }
+        }
+      }
+
       ColumnLayout {
+        visible: !root.showModules
         Layout.fillWidth: true
         spacing: Commons.Style.space(2)
         Label {

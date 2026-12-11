@@ -1,0 +1,191 @@
+"""Memory module details: firmware inventory through udev and SPD timing profiles."""
+import binascii
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ARGV = "info --query=property --path=/sys/class/dmi/id"
+
+# Properties as `udevadm info --query=property` prints them for systemd's dmi_memory_id.
+FIRMWARE = {
+    0: {"LOCATOR": "DIMM_A1", "BANK_LOCATOR": "NODE 1", "SIZE": 17179869184, "TYPE": "DDR4",
+        "FORM_FACTOR": "DIMM", "RANK": 2, "SPEED_MTS": 3466, "CONFIGURED_SPEED_MTS": 2495,
+        "CONFIGURED_VOLTAGE": "0.003", "MANUFACTURER": "Undefined", "PART_NUMBER": "F4-3600C16-16GTZNC",
+        "SERIAL_NUMBER": "SERIAL-SECRET", "ASSET_TAG": "ASSET-SECRET"},
+    1: {"PRESENT": 0, "LOCATOR": "DIMM_A2"},
+    2: {"LOCATOR": "DIMM_B1", "BANK_LOCATOR": "NODE 1", "SIZE": 8589934592, "TYPE": "DDR4",
+        "FORM_FACTOR": "DIMM", "RANK": 1, "SPEED_MTS": 3200, "CONFIGURED_SPEED_MTS": 3200,
+        "CONFIGURED_VOLTAGE": "1.35", "MANUFACTURER": "04CD", "PART_NUMBER": "  Example-8G  "},
+    3: {"LOCATOR": "ChannelA-DIMM0", "SIZE": 34359738368, "TYPE": "DDR5", "FORM_FACTOR": "SODIMM",
+        "MANUFACTURER": "Samsung", "PART_NUMBER": "M425R4GA3BB0-CQKOD", "SPEED_MTS": 5600,
+        "CONFIGURED_SPEED_MTS": 5600, "CONFIGURED_VOLTAGE": "1.1"},
+    4: {"LOCATOR": "DIMM_C1", "SIZE": 0, "MANUFACTURER": "Kingston"},
+}
+
+
+def properties(devices=FIRMWARE):
+    lines = ["MEMORY_ARRAY_NUM_DEVICES=%d" % len(devices)]
+    for index, fields in devices.items():
+        lines += [f"MEMORY_DEVICE_{index}_{key}={value}" for key, value in fields.items()]
+    return "\n".join(lines) + "\n"
+
+
+def crc(data, start, end, at):
+    struct.pack_into("<H", data, at, binascii.crc_hqx(bytes(data[start:end]), 0))
+
+
+def spd_ddr4():
+    data = bytearray(512)
+    data[:4] = b"\x23\x11\x0c\x02"      # 384 bytes used, DDR4 UDIMM
+    data[18:20] = bytes((5, 10))         # tCKmin 0.625 ns, tCKmax 1.25 ns
+    data[21] = 0x80                      # CAS latency 22 supported
+    data[24:29] = bytes((110, 110, 110, 1, 0))  # tAA/tRCD/tRP 13.75 ns, tRAS 32 ns
+    data[320:322] = bytes((0x80, 0x2C))  # JEP106 bank 1, Micron
+    data[325:329] = b"\xde\xad\xbe\xef"  # serial: never exported
+    data[329:349] = b"EX-3200-SPD".ljust(20)
+    data[384:388] = b"\x0c\x4a\x01\x20"  # XMP 2.0, profile 1 enabled
+    data[393] = 0xa3                     # 1.35 V
+    data[396] = 5                        # tCK 0.625 ns
+    data[401:406] = bytes((80, 90, 90, 0, 180))  # 16-18-18-36
+    crc(data, 0, 126, 126)
+    crc(data, 128, 254, 254)
+    return data
+
+
+def spd_ddr5():
+    data = bytearray(1024)
+    data[:4] = b"\x30\x10\x12\x02"      # DDR5 UDIMM
+    struct.pack_into("<H", data, 20, 416)   # tCKAVGmin 416 ps
+    data[24:29] = bytes((0x7a, 0x0d, 0, 0, 0))  # CL 22..42, includes 40
+    struct.pack_into("<HHHH", data, 30, 16000, 16000, 16000, 32000)
+    data[512:514] = bytes((0x80, 0xCE))  # JEP106 bank 1, Samsung
+    data[517:521] = b"\x01\x02\x03\x04"  # serial: never exported
+    data[521:551] = b"M425R4GA3BB0-CQKOD".ljust(30)
+    crc(data, 0, 510, 510)
+    return data
+
+
+class MemoryInventoryTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name)
+        self.sysfs = self.path / "sys"
+        self.sysfs.mkdir()
+        self.udevadm = self.fake_udevadm(properties())
+
+    def fake_udevadm(self, text, status=0):
+        fixture = self.path / "udev.properties"
+        fixture.write_text(text)
+        tool = self.path / "udevadm"
+        tool.write_text(f'#!/bin/sh\n[ "$*" = "{ARGV}" ] || exit 3\ncat "{fixture}"\nexit {status}\n')
+        tool.chmod(0o755)
+        return tool
+
+    def memory(self, udevadm=None):
+        tool = udevadm or self.udevadm
+        run = subprocess.run([sys.executable, "-IB", str(ROOT / "collector.py"), "--memory",
+                              "--sysfs", str(self.sysfs), "--udevadm", str(tool)],
+                             capture_output=True, text=True, timeout=8, check=False)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(run.stdout.count("\n"), 1)
+        self.assertNotIn("SECRET", run.stdout)
+        payload = json.loads(run.stdout)
+        self.assertEqual(payload["version"], 1)
+        return payload["memory"]
+
+    def add_spd(self, address, data, driver="ee1004", name=None):
+        device = self.sysfs / f"devices/pci0000:00/0000:00:1f.3/i2c-{address.split('-')[0]}/{address}"
+        device.mkdir(parents=True)
+        (device / "name").write_text((name or driver) + "\n")
+        leaf = device / "eeprom"
+        if isinstance(data, Path):
+            leaf.symlink_to(data)
+        else:
+            leaf.write_bytes(bytes(data))
+        alias = self.sysfs / "bus/i2c/drivers" / driver / address
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(device, target_is_directory=True)
+
+    def test_firmware_inventory_keeps_populated_slots_without_serials(self):
+        memory = self.memory()
+        self.assertTrue(memory["firmware"])
+        rows = [(m["slot"], m["bank"], m["sizeMiB"], m["type"], m["form"], m["ranks"], m["maxMts"],
+                 m["configuredMts"], m["configuredMv"], m["manufacturer"], m["manufacturerSource"], m["part"])
+                for m in memory["modules"]]
+        self.assertEqual(rows, [
+            ("DIMM_A1", "NODE 1", 16384, "DDR4", "DIMM", 2, 3466, 2495, None, "G.Skill", "part_number",
+             "F4-3600C16-16GTZNC"),
+            ("DIMM_B1", "NODE 1", 8192, "DDR4", "DIMM", 1, 3200, 3200, 1350, "G.Skill", "firmware", "Example-8G"),
+            ("ChannelA-DIMM0", "", 32768, "DDR5", "SODIMM", None, 5600, 5600, 1100, "Samsung", "firmware",
+             "M425R4GA3BB0-CQKOD"),
+        ])
+        self.assertEqual((memory["spd"], memory["spdUnreadable"]), ([], 0))
+
+    def test_unknown_vendor_formats_are_not_guessed(self):
+        devices = {0: {**FIRMWARE[0], "PART_NUMBER": "ABC-123", "MANUFACTURER": "0000"},
+                   1: {**FIRMWARE[2], "MANUFACTURER": "04CC"}}  # even parity: invalid JEP106 byte
+        memory = self.memory(self.fake_udevadm(properties(devices)))
+        self.assertEqual([(m["manufacturer"], m["manufacturerSource"]) for m in memory["modules"]],
+                         [("", ""), ("", "")])
+
+    def test_udevadm_failure_or_oversized_output_is_an_empty_inventory(self):
+        for text, status in ((properties(), 1), (properties() + "X" * 70_000, 0)):
+            with self.subTest(status=status, bytes=len(text)):
+                result = self.memory(self.fake_udevadm(text, status))
+                self.assertEqual(result, {"firmware": False, "modules": [], "spd": [], "spdUnreadable": 0})
+
+    def test_bound_ddr4_spd_reports_jedec_and_xmp_profiles(self):
+        self.add_spd("3-0050", spd_ddr4())
+        bad = spd_ddr4()
+        bad[24] ^= 1
+        self.add_spd("3-0051", bad)
+        self.add_spd("3-0052", spd_ddr4(), name="other")
+        outside = self.path / "outside.bin"
+        outside.write_bytes(bytes(spd_ddr4()))
+        self.add_spd("3-0053", outside)
+        self.add_spd("3-0054", b"")
+        memory = self.memory()
+        spd, = memory["spd"]
+        self.assertEqual((spd["address"], spd["type"], spd["manufacturer"], spd["part"]),
+                         ("3-0050", "DDR4", "Micron", "EX-3200-SPD"))
+        self.assertEqual(spd["profiles"], [
+            {"kind": "xmp", "number": 1, "rate": 3200, "cycles": [16, 18, 18, 36], "mv": 1350},
+            {"kind": "jedec", "number": 0, "rate": 3200, "cycles": [22, 22, 22, 52], "mv": 1200},
+        ])
+        self.assertEqual(memory["spdUnreadable"], 3)
+        self.assertNotIn("deadbeef", json.dumps(memory))
+
+    def test_bound_ddr5_spd_uses_ddr5_rounding_and_supported_cas(self):
+        self.add_spd("5-0051", spd_ddr5(), driver="spd5118")
+        spd, = self.memory()["spd"]
+        self.assertEqual((spd["type"], spd["manufacturer"], spd["part"]), ("DDR5", "Samsung", "M425R4GA3BB0-CQKOD"))
+        self.assertEqual(spd["profiles"], [
+            {"kind": "jedec", "number": 0, "rate": 4800, "cycles": [40, 39, 39, 77], "mv": 1100}])
+
+    def test_rounded_ddr4_clock_does_not_invent_an_extra_timing_cycle(self):
+        spd = spd_ddr4()
+        spd[386] = 0  # No XMP, DDR4-2400 base timings.
+        spd[18], spd[125] = 7, 214  # 875 ps minus 42 ps is the quantized 833 ps.
+        spd[20:24] = bytes((0, 8, 0, 0))  # Only CL18 available.
+        spd[24:27] = bytes((120, 120, 120))  # 15 ns = 18 cycles at 2400 MT/s.
+        crc(spd, 0, 126, 126)
+        self.add_spd("3-0050", spd)
+        self.assertEqual(self.memory()["spd"][0]["profiles"], [
+            {"kind": "jedec", "number": 0, "rate": 2400, "cycles": [18, 18, 18, 39], "mv": 1200}])
+
+    def test_sensor_snapshots_do_not_read_memory_details(self):
+        self.add_spd("3-0050", spd_ddr4())
+        run = subprocess.run([sys.executable, "-IB", str(ROOT / "collector.py"), "--sysfs", str(self.sysfs),
+                              "--udevadm", str(self.udevadm)], capture_output=True, text=True, timeout=8, check=False)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertNotIn("memory", json.loads(run.stdout))
+
+
+if __name__ == "__main__":
+    unittest.main()

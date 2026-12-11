@@ -1,14 +1,17 @@
 """Read-only Linux hardware sensors. Emits a versioned JSON snapshot or NDJSON stream."""
 
 import argparse
+import binascii
 import hashlib
 import itertools
 import json
 import math
 import os
 import re
+import selectors
 import stat
 import struct
+import subprocess
 import sys
 import time
 import unicodedata
@@ -18,6 +21,9 @@ VERSION = 1
 INTERVAL = 1.5
 MAX_GROUPS = 80
 MAX_SENSORS = 512
+MAX_MODULES = 64
+UDEVADM = Path("/usr/bin/udevadm")
+MAX_UDEV_BYTES = 65536
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", re.ASCII)
 I2C_DEVICE = re.compile(r"[0-9]{1,6}-[0-9a-f]{4}")
 HWMON = re.compile(r"(in|curr|power|temp|fan|freq|humidity)(\d{1,3})_(input|average|cap)")
@@ -35,7 +41,7 @@ KINDS = {
     "humidity": ("percent", 1_000),
 }
 ORDER = {key: i for i, key in enumerate(("power", "voltage", "current", "vid", "limit",
-                                          "temperature", "fan", "clock", "percent"))}
+                                          "temperature", "cpu_clock", "fan", "clock", "percent"))}
 GROUP_ORDER = {key: i for i, key in enumerate(("cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other"))}
 CPU_DRIVERS = {"coretemp", "k10temp", "zenpower", "amd_energy", "fam15h_power", "sbrmi", "cpu_thermal", "x86_pkg_temp"}
 GPU_DRIVERS = {"amdgpu", "radeon", "nouveau", "i915", "xe", "nvidia"}
@@ -169,6 +175,242 @@ def pci_slot(path):
 
 def natural(value):
     return [int(token) if i % 2 else token for i, token in enumerate(re.split(r"([0-9]+)", value))]
+
+
+# systemd's dmi_memory_id publishes only system-memory devices. Read its
+# existing properties, not the root-only DMI table or the udev event command.
+MEMORY_PROPERTY = re.compile(r"MEMORY_DEVICE_([0-9]{1,4})_(PRESENT|LOCATOR|BANK_LOCATOR|SIZE|TYPE|FORM_FACTOR|"
+                             r"RANK|SPEED_MTS|CONFIGURED_SPEED_MTS|CONFIGURED_VOLTAGE|MANUFACTURER|PART_NUMBER)")
+SPD_ADDRESS = re.compile(r"[0-9]{1,6}-005[0-7]")
+JEP106 = {(0, 44): "Micron", (0, 45): "SK hynix", (0, 78): "Samsung", (1, 24): "Kingston",
+          (2, 30): "Corsair", (4, 77): "G.Skill", (4, 111): "Team Group", (5, 2): "Patriot Memory",
+          (5, 27): "Crucial"}
+MISSING_MEMORY_LABELS = {"", "unknown", "undefined", "not specified", "not provided", "not available", "none",
+                         "n/a", "to be filled by o.e.m."}
+DDR4_RATES = (1333, 1600, 1866, 2133, 2400, 2666, 2933, 3200)
+DDR5_RATES = range(3200, 12801, 400)
+XMP_RATES = sorted({*DDR4_RATES, *range(1600, 7201, 100)})
+
+
+def udev_memory_properties(executable):
+    if executable is None:
+        return ""
+    deadline = time.monotonic() + 2
+    try:
+        with subprocess.Popen([executable, "info", "--query=property", "--path=/sys/class/dmi/id"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={"PATH": "/usr/bin", "LC_ALL": "C"}) as child:
+            try:
+                pipe = child.stdout
+                assert pipe is not None
+                with selectors.DefaultSelector() as reader:
+                    reader.register(pipe, selectors.EVENT_READ)
+                    data = bytearray()
+                    while len(data) <= MAX_UDEV_BYTES:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not reader.select(remaining):
+                            return ""
+                        chunk = os.read(pipe.fileno(), MAX_UDEV_BYTES + 1 - len(data))
+                        if not chunk:
+                            if child.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                                return data.decode("utf-8", errors="replace")
+                            return ""
+                        data.extend(chunk)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return ""
+
+
+def memory_label(value):
+    label = clean(value)
+    return "" if label.casefold() in MISSING_MEMORY_LABELS else label
+
+
+def memory_number(value, maximum):
+    number = int(value) if re.fullmatch(r"[0-9]{1,16}", value) else 0
+    return number if 0 < number <= maximum else None
+
+
+def memory_voltage(value):
+    # Some firmware publishes placeholder values (e.g. 3 mV).
+    if re.fullmatch(r"[0-9]\.[0-9]{1,3}|[0-9]", value):
+        whole, _, fraction = value.partition(".")
+        mv = int(whole) * 1000 + int(fraction.ljust(3, "0"))
+        if 500 <= mv <= 3600:
+            return mv
+    return None
+
+
+def jedec_vendor(bank, code):
+    # Both bytes use odd parity; the first is the continuation count.
+    if bin(bank).count("1") % 2 and bin(code).count("1") % 2:
+        return JEP106.get((bank & 0x7f, code & 0x7f), "")
+    return ""
+
+
+def firmware_memory(properties):
+    fields = {}
+    available = False
+    for line in properties.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if key == "MEMORY_ARRAY_NUM_DEVICES" and memory_number(value, 65535):
+            available = True
+        match = MEMORY_PROPERTY.fullmatch(key)
+        if match:
+            available = True
+            fields.setdefault(int(match[1]), {})[match[2]] = value
+    modules = []
+    for index, row in sorted(fields.items()):
+        size = memory_number(row.get("SIZE", ""), 0x7fffffff << 20)
+        if row.get("PRESENT") == "0" or size is None or size < 1 << 20:
+            continue
+        slot = memory_label(row.get("LOCATOR", "")) or str(index + 1)
+        part = memory_label(row.get("PART_NUMBER", ""))
+        maker = memory_label(row.get("MANUFACTURER", ""))
+        if re.fullmatch(r"[0-9A-Fa-f]{4}", maker):
+            maker = jedec_vendor(*bytes.fromhex(maker))
+        source = "firmware" if maker else ""
+        # Recognize the public Trident Z RGB/Neo DDR4 part format. Do not
+        # present a part-number match as a firmware vendor or an SPD profile.
+        if not maker and re.fullmatch(r"F4-[0-9]{4}C[0-9]{2}-[0-9]{1,3}GTZ(?:R|NC)", part):
+            maker, source = "G.Skill", "part_number"
+        modules.append({"slot": slot, "bank": memory_label(row.get("BANK_LOCATOR", "")), "part": part,
+                        "type": memory_label(row.get("TYPE", "")), "form": memory_label(row.get("FORM_FACTOR", "")),
+                        "sizeMiB": size // (1 << 20), "ranks": memory_number(row.get("RANK", ""), 15),
+                        "maxMts": memory_number(row.get("SPEED_MTS", ""), 65534),
+                        "configuredMts": memory_number(row.get("CONFIGURED_SPEED_MTS", ""), 65534),
+                        "configuredMv": memory_voltage(row.get("CONFIGURED_VOLTAGE", "")),
+                        "manufacturer": maker, "manufacturerSource": source})
+        if len(modules) >= MAX_MODULES:
+            break
+    return available, modules
+
+
+def spd_timings(kind, number, tck, times, mv, allowed_cas=None, nominal=()):
+    # Rates are 2 / tCK; snap only nominal rates within one SPD fine tick.
+    if not 125 <= tck <= 2500 or not all(0 < x <= 200000 for x in times):
+        return None
+    standard = next((r for r in nominal if abs(2_000_000 - r * tck) <= r), None)
+    rate = standard or round(2_000_000 / tck)
+    # At a nominal speed, use its period rather than flooring a quantized
+    # tCK (e.g. 833 ps for DDR4-2400). Allow one fine tick in the timing.
+    cycles = [max(1, math.ceil((ps - 1) * standard / 2_000_000 if standard else ps / tck)) for ps in times]
+    if allowed_cas is not None:
+        cycles[0] = next((cl for cl in allowed_cas if cl >= cycles[0]), 0)
+    if not all(0 < n <= 2048 for n in cycles) or not 500 <= mv <= 3600:
+        return None
+    return {"kind": kind, "number": number, "rate": rate, "cycles": cycles, "mv": mv}
+
+
+def ddr4_spd(data):
+    def mtb_ftb(coarse, fine):
+        return data[coarse] * 125 + int.from_bytes(data[fine:fine + 1], "little", signed=True)
+
+    def tras(high, low):
+        return ((data[high] & 15) * 256 + data[low]) * 125
+
+    if data[17] != 0:  # Only the defined 125 ps / 1 ps JEDEC timebases.
+        return []
+    profiles = []
+    if data[384:386] == b"\x0c\x4a" and data[387] == 0x20:
+        for number, offset in enumerate((393, 440), 1):
+            if data[386] & (1 << (number - 1)):
+                encoded = data[offset]
+                mv = (encoded >> 7) * 1000 + (encoded & 0x7f) * 10
+                row = spd_timings("xmp", number, mtb_ftb(offset + 3, offset + 38),
+                                  [mtb_ftb(offset + 8, offset + 37), mtb_ftb(offset + 9, offset + 36),
+                                   mtb_ftb(offset + 10, offset + 35), tras(offset + 11, offset + 12)], mv,
+                                  nominal=XMP_RATES)
+                if row:
+                    profiles.append(row)
+    tck = mtb_ftb(18, 125)
+    mask = int.from_bytes(data[20:24], "little")
+    start = 23 if mask & (1 << 31) else 7
+    supported = [start + bit for bit in range(30) if mask & (1 << bit)]
+    row = spd_timings("jedec", 0, tck, [mtb_ftb(24, 123), mtb_ftb(25, 122), mtb_ftb(26, 121), tras(27, 28)],
+                      1200, supported, DDR4_RATES)
+    if row:
+        profiles.append(row)
+    return profiles
+
+
+def ddr5_spd(data):
+    mask = int.from_bytes(data[24:29], "little")
+    supported = [20 + 2 * bit for bit in range(40) if mask & (1 << bit)]
+    row = spd_timings("jedec", 0, struct.unpack_from("<H", data, 20)[0],
+                      struct.unpack_from("<4H", data, 30), 1100, supported, DDR5_RATES)
+    return [row] if row else []
+
+
+def read_spd(path, size):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb", buffering=0) as handle:
+            st = os.fstat(handle.fileno())
+            if stat.S_ISREG(st.st_mode) and st.st_size == size:
+                return handle.read(size) or b""
+    except OSError:
+        pass
+    return b""
+
+
+def spd_memory(sysfs):
+    results, unreadable = [], 0
+    physical, seen = sysfs / "devices", set()
+    deadline = time.monotonic() + 2
+    for driver, size, memory_type, signature, crc_len, maker, part, part_len, decode in (
+        ("ee1004", 512, "DDR4", 0x0c, 126, 320, 329, 20, ddr4_spd),
+        ("spd5118", 1024, "DDR5", 0x12, 510, 512, 521, 30, ddr5_spd),
+    ):
+        for alias in entries(sysfs / "bus/i2c/drivers" / driver):
+            if not SPD_ADDRESS.fullmatch(alias.name) or alias.name in seen:
+                continue
+            device = resolved_under(alias, physical)
+            if device is None or device.name != alias.name or read_text(device / "name", 32) != driver:
+                continue
+            if len(seen) >= MAX_MODULES:
+                return results, unreadable
+            seen.add(alias.name)
+            if time.monotonic() >= deadline:
+                unreadable += 1
+                continue
+            data = read_spd(device / "eeprom", size)
+            if (len(data) != size or data[2] != signature or data[1] >> 4 != 1
+                    or binascii.crc_hqx(data[:crc_len], 0) != int.from_bytes(data[crc_len:crc_len + 2], "little")):
+                unreadable += 1
+                continue
+            name = data[part:part + part_len].rstrip(b" \x00\xff")
+            results.append({"address": alias.name, "type": memory_type,
+                            "manufacturer": jedec_vendor(*data[maker:maker + 2]),
+                            "part": memory_label(name.decode("ascii")) if name.isascii() else "",
+                            "profiles": decode(data)})
+    return results, unreadable
+
+
+def memory_inventory(sysfs, udevadm):
+    firmware, modules = firmware_memory(udev_memory_properties(udevadm))
+    spd, unreadable = spd_memory(sysfs.resolve())
+    return {"version": VERSION, "memory": {"firmware": firmware, "modules": modules, "spd": spd,
+                                           "spdUnreadable": unreadable}}
+
+
+def cpu_numbers(value):
+    cpus, remaining = set(), 4096
+    for span in re.split(r"\s*,\s*|\s+", value):
+        match = re.fullmatch(r"([0-9]{1,6})(?:-([0-9]{1,6}))?", span)
+        if not match:
+            return []
+        first, last = int(match[1]), int(match[2] or match[1])
+        if not 0 < last - first + 1 <= remaining:
+            return []
+        remaining -= last - first + 1
+        cpus.update(range(first, last + 1))
+    return sorted(cpus)
 
 
 def sample(sensor_id, label, kind, value, method, source, status=""):
@@ -544,21 +786,93 @@ class Collector:
 
     def single_cpu_package(self):
         cpus = self.sysfs / "devices/system/cpu"
-        package, remaining = None, 4096
-        for span in read_text(cpus / "present").split(","):
-            match = re.fullmatch(r"([0-9]{1,6})(?:-([0-9]{1,6}))?", span)
-            if not match:
+        package = None
+        for cpu in cpu_numbers(read_text(cpus / "present", 4096)):
+            socket, _ = read_int(cpus / f"cpu{cpu}/topology/physical_package_id")
+            if socket is None or socket < 0 or (package is not None and socket != package):
                 return None
-            first, last = int(match[1]), int(match[2] or match[1])
-            if not 0 < last - first + 1 <= remaining:
-                return None
-            remaining -= last - first + 1
-            for cpu in range(first, last + 1):
-                socket, _ = read_int(cpus / f"cpu{cpu}/topology/physical_package_id")
-                if socket is None or socket < 0 or (package is not None and socket != package):
-                    return None
-                package = socket
+            package = socket
         return package
+
+    def cpu_frequencies(self, package):
+        cpus = self.sysfs / "devices/system/cpu"
+        policies = [p for p in entries(cpus / "cpufreq") if re.fullmatch(r"policy[0-9]{1,6}", p.name)]
+        if not policies:
+            return None
+
+        present = cpu_numbers(read_text(cpus / "present", 4096))
+        topology = {}
+        for cpu in present:
+            directory = cpus / f"cpu{cpu}/topology"
+            ids = tuple(read_int(directory / key)[0] for key in ("physical_package_id", "die_id", "core_id"))
+            if all(value is not None and 0 <= value <= 999999 for value in ids):
+                topology[cpu] = ids
+        domains = {ids[:2] for ids in topology.values()}
+        # coretemp numbers its packages by logical die, not physical socket.
+        # Pair only when the whole topology and a single coretemp device agree.
+        thermal = {}
+        if package and len(domains) == 1 and len(topology) == len(present):
+            rows = [r for r in package["sensors"] if r["kind"] == "temperature" and r["source"].startswith("coretemp/")]
+            if len({r["id"].split("/", 1)[0] for r in rows}) == 1:
+                for row in rows:
+                    match = re.fullmatch(r"Core ([0-9]{1,6})", row["label"])
+                    if match:
+                        core = int(match[1])
+                        thermal[core] = None if core in thermal else row["id"]
+
+        readings = {}
+        for entry in sorted(policies, key=lambda path: natural(path.name)):
+            policy = resolved_under(entry, self.sysfs)
+            if policy is None or policy != entry or not policy.is_dir():
+                continue
+            affected = cpu_numbers(read_text(policy / "affected_cpus", 4096))
+            if not affected:
+                continue  # related_cpus includes offline CPUs
+            field, method = "cpuinfo_cur_freq", "reading"
+            value, hw_status = read_int(policy / field)
+            status = hw_status
+            if value is None or not 0 < value <= 1_000_000_000:
+                field, method = "scaling_cur_freq", "scaling_clock"
+                value, status = read_int(policy / field)
+            mhz = value / 1000 if value is not None and 0 < value <= 1_000_000_000 else None
+            if mhz is None and hw_status == "denied":
+                status = hw_status
+            source = f"cpufreq/{entry.name}/{field}"
+            if any(cpu not in topology for cpu in affected):
+                identifier = f"cpufreq:{entry.name}"
+                readings[identifier] = sample(identifier, f"CPU frequency ({entry.name})", "cpu_clock",
+                                              mhz, method, source, status)
+                continue
+            cores = {topology[cpu] for cpu in affected}
+            shared = len(cores) > 1
+            for socket, die, core in sorted(cores):
+                identifier = f"cpufreq:{socket}:{die}:{core}"
+                old = readings.get(identifier)
+                # SMT may expose multiple policies for one core. Prefer a
+                # readable hardware value or a core-specific policy, then
+                # keep the lowest policy ID among equally good sources.
+                quality = (mhz is not None, method == "reading", not shared)
+                if old and (old["value"] is not None, old["method"] == "reading", not old["sharedPolicy"]) >= quality:
+                    continue
+                label = f"Core {core} frequency" if len(domains) == 1 else f"CPU {socket} die {die} core {core} frequency"
+                row = sample(identifier, label, "cpu_clock", mhz, method, source, status)
+                row["sharedPolicy"] = shared
+                if thermal.get(core):
+                    row["coreTempId"] = thermal[core]
+                readings[identifier] = row
+
+        if not readings:
+            return None
+        if package is not None:
+            package["sensors"].extend(readings.values())
+            return None
+        sockets = {socket for socket, _ in domains}
+        group = make_group("cpu:frequency", "cpu", self.cpu or "CPU frequencies", "CPUFreq")
+        if len(sockets) == 1 and len(topology) == len(present):
+            socket = next(iter(sockets))
+            group.update(id=f"cpu:package:{socket}", label=self.cpu or f"CPU package {socket}")
+        group["sensors"].extend(readings.values())
+        return group
 
     def merge_cpu_package(self, power, hardware, packages):
         sources = [group for group in hardware if group["kind"] == "cpu"]
@@ -601,6 +915,9 @@ class Collector:
         combined_cpu = self.merge_cpu_package(power, hardware, packages)
         if combined_cpu or profile_package:
             self.group_profile_cpu_rails(combined_cpu or profile_package, hardware)
+        clocks = self.cpu_frequencies(combined_cpu)
+        if clocks:
+            hardware.append(clocks)
         groups = sorted((group for group in itertools.chain(power, hardware, self.power_supplies(supplies))
                          if group["sensors"]), key=lambda group: (GROUP_ORDER[group["kind"]], group["id"]))
         count = 0
@@ -619,11 +936,22 @@ class Collector:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stream", action="store_true", help="emit one snapshot per line while running")
-    parser.add_argument("--sysfs", type=Path, default=Path("/sys"), help="read from this sysfs tree (fixture testing)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stream", action="store_true", help="emit one snapshot per line while running")
+    mode.add_argument("--memory", action="store_true", help="emit one read-only memory inventory and exit")
+    parser.add_argument("--sysfs", type=Path, help="read from this sysfs tree (fixture testing)")
+    parser.add_argument("--udevadm", type=Path, help="use this udev property reader with --sysfs (fixture testing)")
     args = parser.parse_args()
-    collector = Collector(args.sysfs)
+    if args.udevadm is not None and (args.sysfs is None or not args.udevadm.is_absolute()):
+        parser.error("--udevadm requires a fixture --sysfs and an absolute executable path")
+    sysfs = args.sysfs or Path("/sys")
     try:
+        if args.memory:
+            # A synthetic sysfs tree must not silently report the host's DIMMs.
+            reader = args.udevadm or (UDEVADM if args.sysfs is None else None)
+            print(json.dumps(memory_inventory(sysfs, reader), separators=(",", ":"), ensure_ascii=True), flush=True)
+            return
+        collector = Collector(sysfs)
         while True:
             started = time.monotonic()
             print(json.dumps(collector.snapshot(), separators=(",", ":"), ensure_ascii=True, allow_nan=False), flush=True)

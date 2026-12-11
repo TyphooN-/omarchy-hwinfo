@@ -263,6 +263,69 @@ class SysfsTest(unittest.TestCase):
                          {("power1", "power"), ("Tctl", "temperature"), ("Tdie", "temperature")})
         self.assertEqual(len({r["id"] for r in rows}), 3)
 
+    def test_cpu_frequencies_follow_physical_cores_not_policy_numbers(self):
+        self.cpu_topology(3, 3, 3)
+        root = "devices/system/cpu"
+        for cpu, core in enumerate((8, 2, 8)):
+            self.put(f"{root}/cpu{cpu}/topology", die_id=4, core_id=core)
+        self.put(f"{root}/cpufreq/policy0", affected_cpus="0", cpuinfo_cur_freq=3_456_000,
+                 scaling_cur_freq=4_000_000)
+        self.put(f"{root}/cpufreq/policy1", affected_cpus="1", cpuinfo_cur_freq=0,
+                 scaling_cur_freq=2_789_000)
+        self.put(f"{root}/cpufreq/policy2", affected_cpus="2", scaling_cur_freq=3_999_000)
+        self.put("class/hwmon/hwmon8", name="coretemp", temp1_label="Package id 0", temp1_input=34_000,
+                 temp2_label="Core 2", temp2_input=28_000, temp3_label="Core 8", temp3_input=38_000)
+
+        group, = self.snapshot()["groups"]
+        self.assertEqual(group["id"], "cpu:package:3")
+        temps = {r["label"]: r["id"] for r in group["sensors"] if r["kind"] == "temperature"}
+        rows = [r for r in group["sensors"] if r["kind"] == "cpu_clock"]
+        self.assertEqual([(r["label"], r["value"], r["source"], r["coreTempId"]) for r in rows], [
+            ("Core 2 frequency", 2789.0, "cpufreq/policy1/scaling_cur_freq", temps["Core 2"]),
+            ("Core 8 frequency", 3456.0, "cpufreq/policy0/cpuinfo_cur_freq", temps["Core 8"]),
+        ])
+        self.assertFalse(any(r.get("sharedPolicy") for r in rows))
+
+    def test_cpu_frequency_stays_visible_without_a_proven_temperature_match(self):
+        self.cpu_topology(3, 3)
+        root = "devices/system/cpu"
+        for cpu, die in enumerate((4, 7)):
+            self.put(f"{root}/cpu{cpu}/topology", die_id=die, core_id=0)
+        self.put(f"{root}/cpufreq/policy0", affected_cpus="0 1", scaling_cur_freq=2_400_000)
+        self.put(f"{root}/cpufreq/policy3", affected_cpus="", related_cpus="3", scaling_cur_freq=3_800_000)
+        chip = self.put("class/hwmon/hwmon8", name="coretemp", temp2_label="Core 0", temp2_input=31_000)
+        for has_temperature in (True, False):
+            with self.subTest(has_temperature=has_temperature):
+                if not has_temperature:
+                    (chip / "temp2_input").unlink()
+                clocks = [r for g in self.snapshot()["groups"] for r in g["sensors"] if r["kind"] == "cpu_clock"]
+                self.assertEqual([r["value"] for r in clocks], [2400.0, 2400.0])
+                self.assertEqual(len({r["id"] for r in clocks}), 2)
+                self.assertTrue(all("coreTempId" not in r for r in clocks))
+                self.assertEqual([r.get("sharedPolicy") for r in clocks], [True, True])
+
+    def test_cpu_frequency_policy_covering_only_smt_threads_is_not_shared_between_cores(self):
+        self.cpu_topology(0, 0)
+        root = "devices/system/cpu"
+        for cpu in (0, 1):
+            self.put(f"{root}/cpu{cpu}/topology", die_id=0, core_id=8)
+        self.put(f"{root}/cpufreq/policy11", affected_cpus="0 1", scaling_cur_freq=3_100_000)
+        group, = self.snapshot()["groups"]
+        clock, = group["sensors"]
+        self.assertEqual((clock["label"], clock["value"], clock.get("sharedPolicy")),
+                         ("Core 8 frequency", 3100, False))
+        self.assertEqual(group["id"], "cpu:package:0")
+
+    def test_policy_frequency_without_topology_never_uses_a_maximum_as_current(self):
+        self.put("devices/system/cpu/cpufreq/policy7", affected_cpus="7", scaling_cur_freq="invalid",
+                 scaling_max_freq=4_400_000)
+        groups = self.snapshot()["groups"]
+        self.assertEqual(len(groups), 1)
+        group, = groups
+        clock, = group["sensors"]
+        self.assertEqual((clock["kind"], clock["value"], clock["status"]), ("cpu_clock", None, "unavailable"))
+        self.assertNotIn("coreTempId", clock)
+
     def test_cpu_group_refuses_unknown_multiple_or_conflicting_packages(self):
         self.cpu_topology(0, 1)
         other = self.sysfs / "devices/system/cpu/cpu1/topology/physical_package_id"

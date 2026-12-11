@@ -1,10 +1,10 @@
 var units = { power: "W", voltage: "V", current: "A", vid: "V", limit: "W", temperature: "°C",
-             fan: "RPM", clock: "MHz", percent: "%" }
+             fan: "RPM", clock: "MHz", cpu_clock: "MHz", percent: "%" }
 var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature: 1,
-                 fan: 0, clock: 0, percent: 0 }
-var electrical = ["power", "voltage", "current", "vid", "limit"]
+                 fan: 0, clock: 0, cpu_clock: 0, percent: 0 }
+var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock"]
 var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
-               "hwinfo_profile", "rapl_service"]
+               "hwinfo_profile", "rapl_service", "scaling_clock"]
 var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable", "sampler_unavailable"]
 
 function boundedString(value, n) {
@@ -47,6 +47,9 @@ function snapshot(line) {
             || !boundedString(r.source, 144) || !Object.prototype.hasOwnProperty.call(units, r.kind)
             || methods.indexOf(r.method) < 0 || statuses.indexOf(r.status) < 0
             || (r.value !== null && (!Number.isFinite(r.value) || Math.abs(r.value) > 1e9))
+            || (r.kind === "cpu_clock" && r.value !== null && r.value <= 0)
+            || (r.coreTempId !== undefined && (r.kind !== "cpu_clock" || !boundedString(r.coreTempId, 256)))
+            || (r.sharedPolicy !== undefined && (r.kind !== "cpu_clock" || typeof r.sharedPolicy !== "boolean"))
             || (r.method === "hwinfo_profile" && !validProfile(r))
             || (r.method === "rapl_service" && !validRaplService(r))) return null
         seenRows[r.id] = true
@@ -58,6 +61,72 @@ function snapshot(line) {
   }
 }
 
+function hasFields(value, keys) {
+  return value !== null && typeof value === "object" && Object.keys(value).length === keys.length
+    && keys.every(function(key) { return Object.prototype.hasOwnProperty.call(value, key) })
+}
+
+function inRange(value, low, high) {
+  return Number.isSafeInteger(value) && value >= low && value <= high
+}
+
+function optionalNumber(value, low, high) {
+  return value === null || inRange(value, low, high)
+}
+
+function memory(line) {
+  if (typeof line !== "string" || line.length > 1048576) return null
+  try {
+    var data = JSON.parse(line)
+    if (!hasFields(data, ["version", "memory"]) || data.version !== 1) return null
+    var m = data.memory
+    if (!hasFields(m, ["firmware", "modules", "spd", "spdUnreadable"]) || typeof m.firmware !== "boolean"
+        || !Array.isArray(m.modules) || m.modules.length > 64 || (!m.firmware && m.modules.length)
+        || !Array.isArray(m.spd) || m.spd.length > 64 || !inRange(m.spdUnreadable, 0, 64 - m.spd.length)) return null
+    var moduleLabels = ["slot", "bank", "type", "form", "manufacturer", "part"]
+    var moduleFields = moduleLabels.concat(["sizeMiB", "ranks", "maxMts", "configuredMts", "configuredMv", "manufacturerSource"])
+    if (!m.modules.every(function(d) {
+      return hasFields(d, moduleFields) && moduleLabels.every(function(key) { return boundedString(d[key], 240) })
+        && d.slot.length > 0 && inRange(d.sizeMiB, 1, 0x7fffffff) && optionalNumber(d.ranks, 1, 15)
+        && optionalNumber(d.maxMts, 1, 65534) && optionalNumber(d.configuredMts, 1, 65534)
+        && optionalNumber(d.configuredMv, 500, 3600)
+        && (d.manufacturer ? ["firmware", "part_number"].indexOf(d.manufacturerSource) >= 0 : d.manufacturerSource === "")
+    })) return null
+    var seen = Object.create(null)
+    if (!m.spd.every(function(s) {
+      if (!hasFields(s, ["address", "type", "manufacturer", "part", "profiles"])
+          || !boundedString(s.address, 11) || !/^[0-9]{1,6}-005[0-7]$/.test(s.address) || seen[s.address]
+          || ["DDR4", "DDR5"].indexOf(s.type) < 0 || !boundedString(s.manufacturer, 240) || !boundedString(s.part, 240)
+          || !Array.isArray(s.profiles) || s.profiles.length > 3) return false
+      seen[s.address] = true
+      var profiles = Object.create(null)
+      return s.profiles.every(function(p) {
+        if (!hasFields(p, ["kind", "number", "rate", "cycles", "mv"])
+            || !(p.kind === "jedec" && p.number === 0 || p.kind === "xmp" && s.type === "DDR4" && inRange(p.number, 1, 2))
+            || profiles[p.number] || !inRange(p.rate, 800, 16000) || !inRange(p.mv, 500, 3600)
+            || !Array.isArray(p.cycles) || p.cycles.length !== 4
+            || !p.cycles.every(function(c) { return inRange(c, 1, 2048) })) return false
+        profiles[p.number] = true
+        return true
+      })
+    })) return null
+    return m
+  } catch (error) {
+    return null
+  }
+}
+
+function memorySummary(memory) {
+  var modules = memory.modules
+  var first = modules[0]
+  return { count: modules.length, mib: modules.reduce(function(sum, m) { return sum + m.sizeMiB }, 0),
+    type: first && modules.every(function(m) { return m.type === first.type }) ? first.type : "",
+    configuredMts: first && modules.every(function(m) { return m.configuredMts === first.configuredMts })
+      ? first.configuredMts || 0 : 0 }
+}
+
+function timings(profile) { return profile.cycles.join("-") }
+
 function key(group, row) {
   return JSON.stringify([group.id, row.id])
 }
@@ -67,7 +136,8 @@ function tracked(row) {
 }
 
 function provenance(row) {
-  return JSON.stringify([row.label, row.kind, row.source, row.method, row.method === "hwinfo_profile" ? row.scale : 0])
+  return JSON.stringify([row.label, row.kind, row.source, row.method, row.method === "hwinfo_profile" ? row.scale : 0,
+    row.sharedPolicy === true])
 }
 
 // Never treat a missing reading as zero, and don't mix different sources or
@@ -103,15 +173,29 @@ function sampleStats(data, previous, tick) {
 
 function table(data, stats, collapsed, view, stale) {
   var rows = []
-  if (!data) return rows
+  if (!data || view === "modules") return rows
   data.groups.forEach(function(group) {
-    var sensors = view === "all" ? group.sensors : group.sensors.filter(function(row) {
+    var paired = Object.create(null)
+    if (view === "all" && group.kind === "cpu") {
+      var temperatures = Object.create(null)
+      group.sensors.forEach(function(row) {
+        if (row.kind === "temperature") temperatures[row.id] = true
+      })
+      group.sensors.forEach(function(row) {
+        var id = row.coreTempId
+        if (row.kind === "cpu_clock" && temperatures[id])
+          paired[id] = Object.prototype.hasOwnProperty.call(paired, id) ? null : row
+      })
+    }
+    var sensors = group.sensors.filter(function(row) {
+      if (view === "all") return paired[row.coreTempId] !== row
       return view === "temperature" ? row.kind === "temperature" : electrical.indexOf(row.kind) >= 0
     })
     if (!sensors.length) return
     var folded = collapsed[group.id] === true
     rows.push({ rowId: JSON.stringify([group.id]), groupId: group.id, isGroup: true, folded: folded,
       title: group.label, detail: group.detail, count: sensors.length, unit: "", places: 0, method: "", status: "",
+      hasPairedClock: false, pairedMHz: -1, clockMethod: "", clockSource: "", sharedClock: false,
       hasCurrent: false, hasStats: false, reading: 0, rawMv: -1, profileScale: 0, lo: 0, hi: 0, mean: 0 })
     if (folded) return
     sensors.forEach(function(row) {
@@ -119,10 +203,14 @@ function table(data, stats, collapsed, view, stale) {
       var stat = stats[id]
       if (stat && stat.fingerprint !== provenance(row)) stat = null
       var profiled = row.method === "hwinfo_profile"
+      var frequency = paired[row.id]
       rows.push({ rowId: id, groupId: group.id, isGroup: false, folded: false, title: row.label,
         detail: row.source, count: 0, unit: units[row.kind], places: row.method === "rapl_service" ? 0 : decimals[row.kind],
         method: row.method,
         status: row.status, hasCurrent: !stale && row.value !== null, hasStats: Boolean(stat),
+        hasPairedClock: Boolean(frequency), pairedMHz: frequency && !stale && frequency.value !== null ? frequency.value : -1,
+        clockMethod: frequency ? frequency.method : "", clockSource: frequency ? frequency.source : "",
+        sharedClock: (frequency || row).sharedPolicy === true,
         rawMv: profiled && !stale && row.rawMv !== null ? row.rawMv : -1, profileScale: profiled ? row.scale : 0,
         reading: row.value === null ? 0 : row.value, lo: stat ? stat.lo : 0, hi: stat ? stat.hi : 0, mean: stat ? stat.mean : 0 })
     })
