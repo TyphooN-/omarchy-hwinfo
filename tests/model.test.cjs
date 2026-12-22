@@ -62,9 +62,35 @@ test("only new RAPL service averages count and zero is a measurement", () => {
   stats = model.sampleStats(service(null), stats, 4);
   stats = model.sampleStats(latest, stats, 5);
   const row = model.table(latest, stats, empty, "electrical", false)[1];
-  assert.deepEqual([row.reading, row.lo, row.hi, row.mean, row.places], [30, 0, 30, 15, 0]);
-  for (const [value, stamp] of [[1, undefined], [1.5, 5000], [10001, 5000], [1, -1], [null, 5000]]) {
+  assert.deepEqual([row.reading, row.lo, row.hi, row.mean, row.places], [30, 0, 30, 15, 1]);
+  for (const [value, stamp] of [[1, undefined], [1.51, 5000], [-0.1, 5000], [10000.1, 5000], [1, -1], [null, 5000]]) {
     assert.equal(service(value, stamp), null);
+  }
+});
+
+test("RAPL tenths reach every power column in both sensor views", () => {
+  const sample = value => model.snapshot(JSON.stringify(data(value, { method: "rapl_service", sampleMs: 5000 })));
+  const latest = sample(30.4);
+  assert.ok(latest);
+  const first = data(0, { method: "rapl_service", sampleMs: 1000 });
+  const stats = model.sampleStats(latest, model.sampleStats(first, empty, 1), 2);
+  for (const view of ["electrical", "all"]) {
+    const r = model.table(latest, stats, empty, view, false)[1];
+    assert.deepEqual([r.reading, r.lo, r.hi, r.mean].map(v => v.toFixed(r.places)), ["30.4", "0.0", "30.4", "15.2"]);
+  }
+});
+
+test("power totals validate and track the history of each combined sample", () => {
+  for (const method of ["sum", "package_gpu"]) {
+    const parse = (value, kind = "power") => model.snapshot(JSON.stringify(data(value, { method, kind })));
+    const first = parse(60.5), next = parse(60.1);
+    assert.ok(first && next);
+    assert.equal(parse(1, "limit"), null);
+    assert.equal(parse(-1), null);
+    const stats = model.sampleStats(next, model.sampleStats(first, empty, 1), 2);
+    const r = model.table(next, stats, empty, "electrical", false)[1];
+    assert.deepEqual([r.reading, r.lo, r.hi, r.mean].map(v => v.toFixed(r.places)), ["60.1", "60.1", "60.5", "60.3"]);
+    assert.equal(model.table(next, stats, empty, "temperature", false).length, 0);
   }
 });
 

@@ -148,7 +148,8 @@ def rapl_snapshot(path, now_ms):
         zone, name, watts = item["zone"], item["name"], item["watts"]
         if (not isinstance(zone, str) or not RAPL_ZONE.fullmatch(zone) or zone in result
                 or not isinstance(name, str) or not PACKAGE_ZONE.fullmatch(name)
-                or type(watts) is not int or not 0 <= watts <= 10_000):
+                or type(watts) not in (int, float) or not 0 <= watts <= 10_000
+                or not (watts * 10.0).is_integer()):
             return {}
         result[zone] = (name, watts, stamp)
     return result
@@ -485,6 +486,63 @@ def pmbus_estimates(rows, chip):
         if watts not in direct and len(volts) == len(current) == 1 and volts[0]["value"] > 0:
             yield sample(f"pmbus:{watts}", title, "power", volts[0]["value"] * current[0]["value"],
                          "estimated", f"{chip}/{name} × {amps}")
+
+
+def add_power_totals(power, hardware):
+    """Select one primary channel per device before merging CPU groups."""
+    gpus, packages, platform = {}, {}, {}
+
+    def choose(target, key, group, row):
+        # A readable alias beats a missing one. Prefer direct input, then MSR over MMIO.
+        value = row["value"]
+        rank = (value is None or value < 0, row["method"] != "reading",
+                group["id"].startswith("powercap:intel-rapl-"), group["id"])
+        if key not in target or rank < target[key][0]:
+            target[key] = (rank, group, row)
+
+    for group in hardware:
+        if group["kind"] != "gpu":
+            continue
+        for row in group["sensors"]:
+            if row["id"] in ("power1_input", "power1_average"):
+                choose(gpus, group["id"].partition(":hwmon")[0], group, row)
+    for group in power:
+        zone = group["id"].removeprefix("powercap:")
+        if not RAPL_ZONE.fullmatch(zone):
+            continue
+        for row in group["sensors"]:
+            if row["kind"] != "power" or row["id"].partition("/")[0] != zone:
+                continue  # Nested core, DRAM and integrated GPU counters overlap package power.
+            if re.fullmatch(r"CPU package [0-9]+", group["label"]):
+                choose(packages, group["label"], group, row)
+            elif group["label"] == "Power domains · psys":
+                choose(platform, "psys", group, row)
+
+    def total(devices):
+        watts = 0.0
+        for key in sorted(devices):
+            rank, _, row = devices[key]
+            if rank[0]:
+                return None, row["status"] or "unavailable"
+            watts += row["value"]
+        return watts, ""
+
+    if gpus:
+        gpu, status = total(gpus)
+        owner = gpus[min(gpus)][1]
+        owner["sensors"].append(sample("total/gpu", "Total GPU Power Draw", "power", gpu,
+                                       "sum", f"GPU × {len(gpus)}", status))
+    if platform and not platform["psys"][0][0]:
+        # PSys is a platform measurement, never another term in the component sum.
+        row = platform["psys"][2]
+        row.update(label="Total System Power Draw", source="Platform (PSys) · " + row["source"])
+    elif gpus and packages:
+        cpu, cpu_status = total(packages)
+        estimate = None if cpu is None or gpu is None else cpu + gpu
+        owner = packages[min(packages)][1]
+        owner["sensors"].append(sample("total/system", "Total System Power Draw", "power", estimate,
+                                       "package_gpu", f"CPU × {len(packages)} + GPU × {len(gpus)}",
+                                       cpu_status or status))
 
 
 class Collector:
@@ -909,6 +967,7 @@ class Collector:
                 seen.add(path)
                 supplies[entry.name] = path
         power, hardware = list(self.powercap()), list(self.hwmon(seen))
+        add_power_totals(power, hardware)
         packages = [group for group in power if re.fullmatch(r"CPU package [0-9]+", group["label"])]
         profile_package = (packages[0] if len(packages) == 1 and packages[0]["id"].startswith("powercap:intel-rapl:")
                            else None)

@@ -151,7 +151,7 @@ static size_t start_zones(int tree, struct zone zones[MAX_ZONES])
     return count;
 }
 
-static bool delta_watts(uint64_t before, uint64_t after, uint64_t top, int64_t elapsed, unsigned *watts)
+static bool delta_deciwatts(uint64_t before, uint64_t after, uint64_t top, int64_t elapsed, unsigned *tenths)
 {
     if (elapsed < SAMPLE_MS || elapsed > MAX_INTERVAL_MS || before >= top || after >= top)
         return false;
@@ -167,7 +167,8 @@ static bool delta_watts(uint64_t before, uint64_t after, uint64_t top, int64_t e
     uint64_t divisor = (uint64_t)elapsed * 1000;  /* microjoules / milliseconds / 1000 */
     if (delta > divisor * MAX_WATTS)
         return false;
-    *watts = (unsigned)((delta + divisor / 2) / divisor);
+    /* Check the unrounded rate before scaling, so delta * 10 cannot overflow. */
+    *tenths = (unsigned)((delta * 10 + divisor / 2) / divisor);
     return true;
 }
 
@@ -194,16 +195,17 @@ static int finish_zones(int output, const struct zone *zones, size_t count, int6
         const struct zone *zone = &zones[i];
         char name[sizeof zone->name];
         uint64_t after, top;
-        unsigned watts;
+        unsigned tenths;
         if (!read_line(zone->fd, "name", name, sizeof name) || strcmp(name, zone->name) != 0 ||
             !read_number(zone->fd, "max_energy_range_uj", &top) || top != zone->top ||
             !read_number(zone->fd, "energy_uj", &after))
             continue;
         /* A late read must not inflate watts or escape the interval bound. */
         int64_t end_ms = boot_millis();
-        if (end_ms < 0 || !delta_watts(zone->energy, after, top, end_ms - zone->start_ms, &watts))
+        if (end_ms < 0 || !delta_deciwatts(zone->energy, after, top, end_ms - zone->start_ms, &tenths))
             continue;
-        fprintf(stream, "%s{\"zone\":\"%s\",\"name\":\"%s\",\"watts\":%u}", separator, zone->id, zone->name, watts);
+        fprintf(stream, "%s{\"zone\":\"%s\",\"name\":\"%s\",\"watts\":%u.%u}",
+                separator, zone->id, zone->name, tenths / 10, tenths % 10);
         separator = ",";
     }
     fputs("]}\n", stream);

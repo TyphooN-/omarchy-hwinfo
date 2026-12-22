@@ -68,6 +68,8 @@
   "methods.reading": "Driver reading",
   "methods.raw": "Unmapped input",
   "methods.driver_avg": "Driver average",
+  "methods.sum": "GPU sum",
+  "methods.package_gpu": "CPU + GPU estimate",
   "methods.limit": "Configured limit",
   "methods.request": "Voltage request (VID)",
   "methods.counter": "Energy counter interval",

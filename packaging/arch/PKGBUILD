@@ -1,6 +1,6 @@
 # Maintainer: TyphooN
 pkgname=omarchy-hwinfo-rapl
-pkgver=1.5.0
+pkgver=1.6.0
 pkgrel=1
 pkgdesc='Confined system sampler for Omarchy Hardware Sensors CPU package power'
 arch=('x86_64')
@@ -10,7 +10,7 @@ depends=('systemd')
 makedepends=('gcc' 'glibc')
 options=('!debug' '!lto')
 source=('rapl-sampler.c' 'omarchy-hwinfo-rapl.service' 'omarchy-hwinfo-rapl.timer' 'omarchy-hwinfo-rapl.conf' 'LICENSE')
-sha256sums=('3cceaa299ae58df976ebe2ea4c804a1221e09ba3a4047d43084595341e33dc54'
+sha256sums=('843ca7f493bb916e352326e1e0d9c08981543c0f3c3317ba2136350aa7885a9e'
             '7f949573f401be00afa7dfb880076ada32dda6ccc48586b16079de8f056f64a0'
             '451de84faecf6ff659596040080e3bf1aadddd10ab7b9e8190135ebc82b8d718'
             '56cf609625a204801e5fbdb9859baa1adaa7375463b0ffe8ee1bc57fc9299bd4'

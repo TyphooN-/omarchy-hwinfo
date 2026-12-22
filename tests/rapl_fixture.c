@@ -51,15 +51,18 @@ static int fixture_openat(int directory, const char *name, int flags, ...)
 
 static int check_arithmetic(void)
 {
-    unsigned watts = 0;
-    if (!delta_watts(10, 0, 99, 2000, &watts) &&
-        delta_watts(95000000, 5000000, 100000000, 2000, &watts) && watts == 5 &&
-        delta_watts(5000000, 5000000, 100000000, 2000, &watts) && watts == 0 &&
-        delta_watts(5000000, 31200000, 100000000, 2000, &watts) && watts == 13 &&
-        !delta_watts(5000000, 0, 100000000, 2000, &watts) &&
-        !delta_watts(1, 2, 100, 1999, &watts) &&
-        !delta_watts(1, 2, 100, 4001, &watts) &&
-        !delta_watts(1, UINT64_MAX - 1, UINT64_MAX, 2000, &watts))
+    unsigned tenths = 0;
+    if (!delta_deciwatts(10, 0, 99, 2000, &tenths) &&
+        delta_deciwatts(95000000, 5000000, 100000000, 2000, &tenths) && tenths == 50 &&
+        delta_deciwatts(5000000, 5000000, 100000000, 2000, &tenths) && tenths == 0 &&
+        delta_deciwatts(5000000, 31299999, 100000000, 2000, &tenths) && tenths == 131 &&
+        delta_deciwatts(5000000, 31300000, 100000000, 2000, &tenths) && tenths == 132 &&
+        delta_deciwatts(0, 20000000000, UINT64_MAX, 2000, &tenths) && tenths == 100000 &&
+        !delta_deciwatts(0, 20000000001, UINT64_MAX, 2000, &tenths) &&
+        !delta_deciwatts(5000000, 0, 100000000, 2000, &tenths) &&
+        !delta_deciwatts(1, 2, 100, 1999, &tenths) &&
+        !delta_deciwatts(1, 2, 100, 4001, &tenths) &&
+        !delta_deciwatts(1, UINT64_MAX - 1, UINT64_MAX, 2000, &tenths))
         return 0;
     fputs("energy interval oracle failed\n", stderr);
     return 1;

@@ -74,7 +74,8 @@ class RaplSamplerTest(unittest.TestCase):
 
         def update():
             self.assertEqual(old.read_text(), "previous snapshot\n")
-            for zone, value in [(msr, 68_000_000), (mmio, 71_000_000), (reset, 1_000_000)]:
+            # Over two seconds, 58.7 J is 29.35 W: round once to the nearest tenth.
+            for zone, value in [(msr, 68_700_000), (mmio, 71_000_000), (reset, 1_000_000)]:
                 (zone / "energy_uj").write_text(f"{value}\n", encoding="ascii")
 
         with old.open() as previous_handle:
@@ -84,7 +85,7 @@ class RaplSamplerTest(unittest.TestCase):
         self.assertEqual(result["version"], 1)
         self.assertGreater(result["sampled_ms"], 0)
         self.assertCountEqual(result["zones"], [
-            {"zone": "intel-rapl:0", "name": "package-0", "watts": 29},
+            {"zone": "intel-rapl:0", "name": "package-0", "watts": 29.4},
             {"zone": "intel-rapl-mmio:0", "name": "package-0", "watts": 30},
             {"zone": "amd-rapl:a", "name": "package-4-die-2", "watts": 0},
         ])

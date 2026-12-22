@@ -4,7 +4,7 @@ var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature
                  fan: 0, clock: 0, cpu_clock: 0, percent: 0 }
 var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock"]
 var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
-               "hwinfo_profile", "rapl_service", "scaling_clock"]
+               "hwinfo_profile", "rapl_service", "scaling_clock", "sum", "package_gpu"]
 var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable", "sampler_unavailable"]
 
 function boundedString(value, n) {
@@ -22,7 +22,7 @@ function validRaplService(row) {
   if (row.kind !== "power") return false
   if (row.value === null) return row.sampleMs === undefined
   return Number.isSafeInteger(row.sampleMs) && row.sampleMs >= 0
-    && Number.isInteger(row.value) && row.value >= 0 && row.value <= 10000
+    && Number.isInteger(row.value * 10) && row.value >= 0 && row.value <= 10000
 }
 
 function snapshot(line) {
@@ -50,6 +50,7 @@ function snapshot(line) {
             || (r.kind === "cpu_clock" && r.value !== null && r.value <= 0)
             || (r.coreTempId !== undefined && (r.kind !== "cpu_clock" || !boundedString(r.coreTempId, 256)))
             || (r.sharedPolicy !== undefined && (r.kind !== "cpu_clock" || typeof r.sharedPolicy !== "boolean"))
+            || ((r.method === "sum" || r.method === "package_gpu") && (r.kind !== "power" || r.value < 0))
             || (r.method === "hwinfo_profile" && !validProfile(r))
             || (r.method === "rapl_service" && !validRaplService(r))) return null
         seenRows[r.id] = true
@@ -205,7 +206,7 @@ function table(data, stats, collapsed, view, stale) {
       var profiled = row.method === "hwinfo_profile"
       var frequency = paired[row.id]
       rows.push({ rowId: id, groupId: group.id, isGroup: false, folded: false, title: row.label,
-        detail: row.source, count: 0, unit: units[row.kind], places: row.method === "rapl_service" ? 0 : decimals[row.kind],
+        detail: row.source, count: 0, unit: units[row.kind], places: decimals[row.kind],
         method: row.method,
         status: row.status, hasCurrent: !stale && row.value !== null, hasStats: Boolean(stat),
         hasPairedClock: Boolean(frequency), pairedMHz: frequency && !stale && frequency.value !== null ? frequency.value : -1,

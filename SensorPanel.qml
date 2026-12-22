@@ -481,7 +481,7 @@ Ui.KeyboardPanel {
                 spacing: 0
                 Label {
                   Layout.fillWidth: true
-                  text: entry.title
+                  text: entry.method === "package_gpu" ? "~ " + entry.title : entry.title
                   font.bold: entry.isGroup
                 }
                 Label {

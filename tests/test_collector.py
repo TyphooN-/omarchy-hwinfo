@@ -70,6 +70,7 @@ class SysfsTest(unittest.TestCase):
         sensors = {item["id"]: (item["kind"], item["value"], item["method"]) for item in group["sensors"]}
         self.assertEqual(sensors, {
             "power1_input": ("power", 29.5, "reading"),
+            "total/gpu": ("power", 29.5, "sum"),
             "power1_cap": ("limit", 250.0, "limit"),
             "in0_input": ("voltage", 0.824, "reading"),
             "curr1_input": ("current", 4.2, "reading"),
@@ -77,6 +78,35 @@ class SysfsTest(unittest.TestCase):
             "fan1_input": ("fan", 0, "reading"),
             "freq1_input": ("clock", 875, "reading"),
         })
+
+    def test_power_totals_select_one_package_and_one_sensor_per_gpu(self):
+        self.cpu_topology(0)
+        self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=50_400_000,
+                 constraint_0_power_limit_uw=150_000_000)
+        self.put("class/powercap/intel-rapl:0:0", name="core", power_uw=39_000_000)
+        self.put("class/hwmon/hwmon0", name="pmbus", power1_input=90_000_000)
+        for index, slot, readings in [(1, "03", dict(power1_average=99_000_000, power1_input=5_250_000,
+                                                   power1_cap=200_000_000, power2_input=2_000_000)),
+                                      (2, "07", dict(power1_average=8_750_000)),
+                                      (3, "03", dict(power1_average=5_000_000))]:
+            chip = self.put(f"devices/0000:{slot}:00.0/hwmon/hwmon{index}", name="amdgpu", **readings)
+            self.link(f"class/hwmon/hwmon{index}", chip)
+
+        def totals():
+            snapshot = self.snapshot()
+            self.assertFalse(snapshot["truncated"])
+            return sorted((r["label"], r["value"], r["method"]) for group in snapshot["groups"]
+                          for r in group["sensors"] if r["label"].startswith("Total "))
+
+        gpu, system = "Total GPU Power Draw", "Total System Power Draw"
+        self.assertEqual(totals(), [(gpu, 14.0, "sum"), (system, 64.4, "package_gpu")])
+        self.put("class/powercap/intel-rapl-mmio:0", name="package-0", power_uw=49_000_000)
+        self.put("class/powercap/intel-rapl:1", name="package-1", power_uw=20_000_000)
+        self.assertEqual(totals(), [(gpu, 14.0, "sum"), (system, 84.4, "package_gpu")])
+        self.put("devices/0000:07:00.0/power", runtime_status="suspended")
+        self.assertEqual(totals(), [(gpu, None, "sum"), (system, None, "package_gpu")])
+        self.put("class/powercap/intel-rapl:2", name="psys", power_uw=111_500_000)
+        self.assertEqual(totals(), [(gpu, None, "sum"), (system, 111.5, "reading")])
 
     def test_known_chip_rails_stay_distinct_from_unverified_board_inputs(self):
         self.put("class/dmi/id", board_vendor="MSI", board_name="X99A GODLIKE GAMING (MS-7883)")
@@ -416,7 +446,7 @@ class SysfsTest(unittest.TestCase):
                          power1_average=7_200_000, power1_cap=120_000_000)
         self.link("class/hwmon/hwmon8", hwmon)
         self.assertEqual([(r["value"], r["status"]) for r in self.snapshot()["groups"][0]["sensors"]],
-                         [(None, "sleeping"), (None, "sleeping"), (None, "sleeping")])
+                         [(None, "sleeping")] * 4)
 
     def test_empty_machine_returns_a_complete_empty_snapshot(self):
         self.assertEqual(self.snapshot(), {"version": 1, "groups": [], "truncated": False})
@@ -438,11 +468,11 @@ class SysfsTest(unittest.TestCase):
         self.assertEqual({(r["kind"], r["value"], r["status"]) for r in first["sensors"]},
                          {("power", None, "warming"), ("limit", 120.0, "")})
         now[0] = 22.0
-        (root / "energy_uj").write_text("31000000\n")
+        (root / "energy_uj").write_text("31800000\n")
         (child / "energy_uj").write_text("11000000\n")
         second, = collector.snapshot()["groups"]
         self.assertEqual([(r["label"], r["value"], r["method"]) for r in second["sensors"]], [
-            ("Package power", 10.0, "counter"), ("CPU core domain power", 3.0, "counter"),
+            ("Package power", 10.4, "counter"), ("CPU core domain power", 3.0, "counter"),
             ("Package long_term limit", 120.0, "limit"),
         ])
 
@@ -498,7 +528,7 @@ class SysfsTest(unittest.TestCase):
         self.rapl_zone("intel-rapl:0:0", "core")
         collector = self.rapl_fixture()
         collector.rapl_cache.write_text(json.dumps({"version": 1, "sampled_ms": 78_000, "zones": [
-            {"zone": "intel-rapl:0", "name": "package-0", "watts": 28},
+            {"zone": "intel-rapl:0", "name": "package-0", "watts": 28.5},
             {"zone": "intel-rapl-mmio:0", "name": "package-0", "watts": 30},
             {"zone": "intel-rapl:a", "name": "package-1-die-2", "watts": 0},
         ]}))
@@ -507,7 +537,7 @@ class SysfsTest(unittest.TestCase):
         rows = {r["id"]: (r["value"], r["method"], r["status"], r.get("sampleMs"))
                 for group in groups for r in group["sensors"]}
         self.assertEqual(rows, {
-            "intel-rapl:0/energy_uj": (28, "rapl_service", "", 78_000),
+            "intel-rapl:0/energy_uj": (28.5, "rapl_service", "", 78_000),
             "intel-rapl-mmio:0/energy_uj": (30, "rapl_service", "", 78_000),
             "intel-rapl:a/energy_uj": (0, "rapl_service", "", 78_000),
             "intel-rapl:0:0/energy_uj": (None, "counter", "denied", None),
@@ -535,7 +565,11 @@ class SysfsTest(unittest.TestCase):
                 {**record, "version": True}, {**record, "zones": [good, good]},
                 {**record, "zones": [{**good, "name": "package-1"}]},
                 {**record, "zones": [{**good, "watts": True}]},
-                {**record, "zones": [{**good, "watts": 10001}]},
+                {**record, "zones": [{**good, "watts": "28.5"}]},
+                {**record, "zones": [{**good, "watts": 28.51}]},
+                {**record, "zones": [{**good, "watts": -0.1}]},
+                {**record, "zones": [{**good, "watts": 10000.1}]},
+                {**record, "zones": [{**good, "watts": float("nan")}]},
             ]:
                 with self.subTest(cache=invalid):
                     cache.write_text(json.dumps(invalid))
@@ -556,7 +590,7 @@ class SysfsTest(unittest.TestCase):
     def test_rapl_direct_paths_win_and_denied_instantaneous_can_use_service(self):
         from collector import read_int
 
-        zone = self.rapl_zone("amd-rapl:1", "package-1", power_uw=31_000_000)
+        zone = self.rapl_zone("amd-rapl:1", "package-1", power_uw=31_400_000)
         collector = self.rapl_fixture()
         collector.rapl_cache.write_text(json.dumps({"version": 1, "sampled_ms": 78_000, "zones": [
             {"zone": "amd-rapl:1", "name": "package-1", "watts": 29},
@@ -567,7 +601,7 @@ class SysfsTest(unittest.TestCase):
             power, = group["sensors"]
             return power["value"], power["method"], power["status"]
 
-        self.assertEqual(row(), (31.0, "reading", ""))
+        self.assertEqual(row(), (31.4, "reading", ""))
         with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name == "power_uw" else read_int(p)):
             self.assertEqual(row(), (None, "counter", "warming"))
         with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name in {"energy_uj", "power_uw"} else read_int(p)):
