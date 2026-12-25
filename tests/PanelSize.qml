@@ -125,7 +125,7 @@ ShellRoot {
       const p = test.panel
       try {
         test.check(++test.polls < 70 && !p.failure, p.failure || "size deadline")
-        if (test.stage === 8) {
+        if (test.stage === 9) {
           if (p.backingWindowVisible || owner.running) return
           pulse.stop()
           if (!test.probeOwners(0)) test.finish()
@@ -139,9 +139,22 @@ ShellRoot {
         }
         const current = [test.stage, card.width, card.height, p.sensorView].join(":")
         if (test.geometry !== current) { test.geometry = current; return }
+        if (test.stage === 8) {
+          if (!p.memoryData && !p.memoryFailed) return
+          const list = test.table(pane)
+          test.checkScrollBar(list, "memory including inventory")
+          // No live DIMM sensors is valid: the entire view can be a long footer.
+          pane.scrollToEdge(true)
+          test.check(list.atYEnd, "End must reach stored profiles")
+          pane.scrollToEdge(false)
+          test.check(list.atYBeginning, "Home must return to the first memory reading or slot summary")
+          pane.closeRequested()
+          test.stage = 9
+          return
+        }
         const action = test.button(pane, p.compactSize ? "Expand" : "Compact")
         test.check(test.fits(action, pane), "size action missing or clipped")
-        for (const text of ["Electrical", "Temperature", "All sensors", "Reset stats"]) {
+        for (const text of ["Electrical", "Temperature", "All sensors", "Memory", "CPU", "Graphics", "Reset stats"]) {
           const item = test.button(pane, text)
           if (!test.fits(item, pane)) {
             const dimensions = item ? [item.mapToItem(pane, 0, 0), item.width, item.height,
@@ -153,6 +166,15 @@ ShellRoot {
 
         if (test.stage === 0) {
           test.check(p.compactSize === false, "expanded default")
+          test.check(!test.button(pane, "Modules"), "old menu still present")
+          for (const [key, label] of [["4", "Memory"], ["5", "CPU"], ["6", "Graphics"]]) {
+            pane.textKey(key, 0)
+            test.check(test.button(pane, label).selected, label + " shortcut")
+          }
+          pane.moveRequested(1, 0)
+          test.check(p.sensorView === "electrical", "cycle to first view")
+          pane.moveRequested(-1, 0)
+          test.check(p.sensorView === "graphics", "cycle to last view")
           pane.textKey("3", 0)
           p.fold("memory:dram")
           test.stage = 1
@@ -191,7 +213,7 @@ ShellRoot {
             test.stage = 7
           } else if (test.stage === 7) {
             test.check(p.compactSize, "keyboard shortcut did not resize")
-            pane.closeRequested()
+            pane.textKey("4", 0)
             test.stage = 8
           }
         }

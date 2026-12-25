@@ -1,33 +1,45 @@
 # Maintainer: TyphooN
 pkgname=omarchy-hwinfo-rapl
-pkgver=1.6.0
+pkgver=1.7.0
 pkgrel=1
-pkgdesc='Confined system sampler for Omarchy Hardware Sensors CPU package power'
+pkgdesc='Confined system readers for Omarchy Hardware Sensors package power, clocks and memory timings'
 arch=('x86_64')
 url='https://github.com/TyphooN-/omarchy-hwinfo'
 license=('GPL-3.0-only')
-depends=('systemd')
+depends=('systemd>=253')
 makedepends=('gcc' 'glibc')
 options=('!debug' '!lto')
-source=('rapl-sampler.c' 'omarchy-hwinfo-rapl.service' 'omarchy-hwinfo-rapl.timer' 'omarchy-hwinfo-rapl.conf' 'LICENSE')
-sha256sums=('843ca7f493bb916e352326e1e0d9c08981543c0f3c3317ba2136350aa7885a9e'
-            '7f949573f401be00afa7dfb880076ada32dda6ccc48586b16079de8f056f64a0'
-            '451de84faecf6ff659596040080e3bf1aadddd10ab7b9e8190135ebc82b8d718'
+source=('rapl-sampler.c' 'memory-reader.c' 'record.h' 'omarchy-hwinfo-rapl.service' 'omarchy-hwinfo-rapl.timer'
+        'omarchy-hwinfo-memory.service' 'omarchy-hwinfo-memory.timer' 'omarchy-hwinfo-rapl.conf' 'LICENSE')
+sha256sums=('dd4f4b2ffb74e5fdb0c1bf9ddbc1ebb6ba85b22802655a913da24d23fee2f104'
+            'febc10c547bb4aba0c6c2d0367fb2c3fd5eb85bfc03ebb5c3c808146753b248d'
+            '84bdaf5b0364f4afa077e4ddbb8ec85b6691ac8af2d8667fd51424a296aedb59'
+            '8fec9865109c0b8b695c0c0f6f8d495bff5eb0f8d13b618f2ef38c31aa339c93'
+            '6382ba504e4382b79763fd515016188ef2c4f2605be8c43947e87d26856e1251'
+            '10fd0c2a4178033ef9b13800c320ec17b56be51bb77385e7175751268b81682e'
+            '51982fe941c04e9f1db1f8c002524bed2fb635d14179432c86f685d7bb92e438'
             '56cf609625a204801e5fbdb9859baa1adaa7375463b0ffe8ee1bc57fc9299bd4'
             '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
 
 build() {
   cd "$srcdir"
-  cc $CPPFLAGS $CFLAGS -std=c17 -Wall -Wextra -Wformat=2 -static-pie rapl-sampler.c $LDFLAGS -o rapl-sampler
+  local name
+  for name in rapl-sampler memory-reader; do
+    cc $CPPFLAGS $CFLAGS -std=c17 -Wall -Wextra -Wformat=2 -static-pie "$name.c" $LDFLAGS -o "$name"
+  done
 }
 
 package() {
   cd "$srcdir"
-  local root="$pkgdir/usr/lib/omarchy-hwinfo/rapl-root"
-  install -d -m0755 "$root/sys/devices/virtual/powercap" "$root/run/omarchy-hwinfo"
-  install -Dm0755 rapl-sampler "$root/rapl-sampler"
-  install -Dm0644 omarchy-hwinfo-rapl.service "$pkgdir/usr/lib/systemd/system/omarchy-hwinfo-rapl.service"
-  install -Dm0644 omarchy-hwinfo-rapl.timer "$pkgdir/usr/lib/systemd/system/omarchy-hwinfo-rapl.timer"
+  local lib="$pkgdir/usr/lib/omarchy-hwinfo" unit
+  install -d -m0755 "$lib/rapl-root/sys/devices/virtual/powercap" "$lib/rapl-root/run/omarchy-hwinfo" \
+    "$lib/rapl-root/sys/devices/system/cpu/intel_uncore_frequency" \
+    "$lib/memory-root/sys" "$lib/memory-root/run/omarchy-hwinfo"
+  install -Dm0755 rapl-sampler "$lib/rapl-root/rapl-sampler"
+  install -Dm0755 memory-reader "$lib/memory-root/memory-reader"
+  for unit in omarchy-hwinfo-{rapl,memory}.{service,timer}; do
+    install -Dm0644 "$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+  done
   install -Dm0644 omarchy-hwinfo-rapl.conf "$pkgdir/usr/lib/sysusers.d/omarchy-hwinfo-rapl.conf"
   install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

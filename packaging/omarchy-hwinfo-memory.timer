@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh the memory controller timings for Omarchy Hardware Sensors
+ConditionPathExists=|/sys/bus/pci/devices/0000:7f:14.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:ff:14.0
+
+[Timer]
+OnActiveSec=1s
+OnCalendar=minutely
+AccuracySec=5s
+Unit=omarchy-hwinfo-memory.service
+
+[Install]
+WantedBy=timers.target

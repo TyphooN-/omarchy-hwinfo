@@ -64,16 +64,21 @@ class InstallTest(unittest.TestCase):
             case "$*" in
                 '-- /usr/bin/pacman -U -- '*)
                     [[ -f $5 ]]; touch -- "$HOME/package-installed"; printf 'package installed\\n' >> "$HOME/calls";;
-                '-- /usr/bin/systemctl enable --now omarchy-hwinfo-rapl.timer')
+                '-- /usr/bin/systemctl enable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer')
                     [[ -e "$HOME/package-installed" && ! -e "$HOME/timer-fails" ]]
                     touch -- "$HOME/timer-active"; printf 'timer activated\\n' >> "$HOME/calls";;
                 *) exit 91;;
             esac
         ''')
         self.stub("systemctl", '''
-            [[ $2 == --quiet && $3 == omarchy-hwinfo-rapl.timer ]]
-            [[ $1 == is-enabled || $1 == is-active ]]
             [[ -e "$HOME/timer-active" ]]
+            case "$*" in
+                'is-enabled --quiet omarchy-hwinfo-rapl.timer'|'is-enabled --quiet omarchy-hwinfo-memory.timer') ;;
+                'is-active --quiet omarchy-hwinfo-rapl.timer') ;;
+                'is-active --quiet omarchy-hwinfo-memory.timer') [[ ! -e "$HOME/memory-timer-inactive" ]];;
+                'show --property=ConditionResult --value omarchy-hwinfo-memory.timer') cat "$HOME/memory-timer-inactive";;
+                *) exit 92;;
+            esac
         ''')
 
     def test_widget_only_install_enables_once_without_administrator(self):
@@ -123,6 +128,30 @@ class InstallTest(unittest.TestCase):
         calls = self.log.read_text().splitlines()
         self.assertLess(calls.index("package installed"), calls.index("timer activated"))
         self.assertLess(calls.index("timer activated"), calls.index("shell shell rescanPlugins"))
+
+    def test_memory_timer_may_only_stay_inactive_without_a_supported_controller(self):
+        self.stub_system_install()
+        inactive = self.home / "memory-timer-inactive"
+        inactive.write_text("yes\n")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(self.plugin.exists())
+        inactive.write_text("no\n")
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_widget()
+
+    def test_memory_service_gets_read_only_files_and_no_capability(self):
+        lines = (ROOT / "packaging/omarchy-hwinfo-memory.service").read_text().splitlines()
+        self.assertEqual([line for line in lines if line.startswith("OpenFile=")], [
+            f"OpenFile=/sys/bus/pci/devices/0000\\x3a{bus}\\x3a{device}.{function}/config:{bus}:read-only,graceful"
+            for bus in ("7f", "ff")
+            for device, functions in ((13, "2345"), (14, "0123"), (15, "01"), (16, "2345"), (17, "0123"))
+            for function in functions])
+        self.assertEqual([line for line in lines if "Capabilit" in line],
+                         ["CapabilityBoundingSet=", "AmbientCapabilities="])
+        self.assertIn("User=omarchy-hwinfo", lines)
+        self.assertIn("NoNewPrivileges=yes", lines)
 
     def test_first_install_checks_registration_after_successful_enable_command(self):
         noop = self.home / "enable-noop"

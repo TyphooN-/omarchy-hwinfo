@@ -108,6 +108,30 @@ class SysfsTest(unittest.TestCase):
         self.put("class/powercap/intel-rapl:2", name="psys", power_uw=111_500_000)
         self.assertEqual(totals(), [(gpu, None, "sum"), (system, 111.5, "reading")])
 
+    def test_device_views_use_domain_ownership_not_the_powercap_parent(self):
+        self.cpu_topology(0)
+        self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=40_000_000)
+        self.put("class/powercap/intel-rapl:0:0", name="core", power_uw=29_000_000)
+        self.put("class/powercap/intel-rapl:0:1", name="dram", power_uw=3_000_000,
+                 constraint_0_power_limit_uw=6_000_000)
+        self.put("class/powercap/intel-rapl:0:2", name="gpu", power_uw=4_000_000)
+        self.put("class/hwmon/hwmon0", name="amdgpu", power1_input=30_000_000)
+
+        def by_device():
+            return {row["label"]: (group["kind"], row["value"]) for group in self.snapshot()["groups"]
+                    for row in group["sensors"]}
+
+        readings = by_device()
+        self.assertEqual(readings["Package power"], ("cpu", 40))
+        self.assertEqual(readings["CPU core domain power"], ("cpu", 29))
+        self.assertEqual(readings["DRAM domain power"], ("memory", 3))
+        self.assertEqual(readings["DRAM domain constraint_0 limit"], ("memory", 6))
+        self.assertEqual(readings["Integrated GPU domain power"], ("gpu", 4))
+        self.assertEqual(readings["Total GPU Power Draw"], ("gpu", 30))
+        self.assertEqual(readings["Total System Power Draw"], ("system", 70))
+        self.put("class/powercap/intel-rapl:1", name="psys", power_uw=90_000_000)
+        self.assertEqual(by_device()["Total System Power Draw"], ("system", 90))
+
     def test_known_chip_rails_stay_distinct_from_unverified_board_inputs(self):
         self.put("class/dmi/id", board_vendor="MSI", board_name="X99A GODLIKE GAMING (MS-7883)")
         self.put("class/hwmon/hwmon4", name="nct6792", in0_input=1216, in1_input=968, in2_input=3248,
@@ -608,6 +632,105 @@ class SysfsTest(unittest.TestCase):
             self.assertEqual(row(), (29, "rapl_service", ""))
         (zone / "power_uw").unlink()
         self.assertEqual(row(), (None, "counter", "warming"))
+
+    def clock_rows(self, ratio, record, *, board=None, stamp=78_000):
+        self.put("devices/system/cpu/cpu0/topology", die_id=0, core_id=0)
+        collector = self.rapl_fixture()
+        collector.base_ratio = ratio
+        collector.board_id = board or collector.board_id
+        cache = collector.rapl_cache.with_name("clocks.json")
+        if record is None:
+            cache.unlink(missing_ok=True)
+        else:
+            cache.write_text(json.dumps({"version": 1, "sampled_ms": stamp, **record}))
+        groups = collector.snapshot()["groups"]
+        self.assertEqual([g["id"] for g in groups], ["cpu:package:0"] if groups else [])
+        return [r for g in groups for r in g["sensors"]]
+
+    def ring(self, name="package_00_die_00", khz=None):
+        path = self.put(f"devices/system/cpu/intel_uncore_frequency/{name}", current_freq_khz=khz or 0)
+        if khz is None:
+            (path / "current_freq_khz").chmod(0)
+        return path / "current_freq_khz"
+
+    def test_base_and_ring_clocks_use_the_measured_tsc_rate(self):
+        from collector import MS7883_BOARD
+
+        self.cpu_topology(0)
+        self.put("devices/system/cpu/cpufreq/policy0", affected_cpus="0", scaling_cur_freq=2_900_000)
+        self.ring()
+        record = {"tsc_khz": 2_290_118, "uncore": [{"package": 0, "die": 0, "khz": 2_700_000}]}
+        base, ring, core = self.clock_rows(22, record, board=MS7883_BOARD)
+        # This board sets the clock in steps of 1/32 MHz, and its BIOS shows 104.09.
+        self.assertEqual((base["label"], base["kind"], base["value"], base["method"], base["sampleMs"]),
+                         ("Base clock", "cpu_clock", 104.09375, "bus_clock", 78_000))
+        self.assertEqual((ring["label"], ring["kind"], ring["value"], ring["method"], ring["sampleMs"]),
+                         ("Ring clock", "cpu_clock", 27 * 104.09375, "ring_clock", 78_000))
+        self.assertEqual(core["label"], "Core 0 frequency")
+        base, ring, _ = self.clock_rows(22, record)
+        self.assertAlmostEqual(base["value"], 104.09627, places=5)
+        self.assertAlmostEqual(ring["value"], 2810.59936, places=4)
+
+    def test_later_cpus_keep_the_nominal_uncore_clock_without_a_base_clock(self):
+        self.cpu_topology(0)
+        self.ring()
+        self.ring("package_00_die_01")
+        self.ring("uncore00")  # Fabric clusters do not name their package here.
+        record = {"tsc_khz": 2_290_118, "uncore": [{"package": 0, "die": 1, "khz": 2_400_000}]}
+        rows = self.clock_rows(None, record)
+        self.assertEqual([(r["label"], r["value"], r["status"]) for r in rows], [
+            ("CPU 0 die 0 uncore clock", None, "unavailable"), ("CPU 0 die 1 uncore clock", 2400.0, "")])
+        self.assertTrue(all(r["source"].endswith("× 100 MHz") for r in rows))
+
+    def test_directly_readable_uncore_ratio_wins_over_the_service(self):
+        self.cpu_topology(0)
+        self.ring(khz=1_200_000)
+        row, = self.clock_rows(None, {"tsc_khz": None, "uncore": [{"package": 0, "die": 0, "khz": 2_700_000}]})
+        self.assertEqual((row["value"], row["status"], row.get("sampleMs")), (1200.0, "", None))
+
+    def test_direct_ring_clock_requires_a_whole_seven_bit_ratio(self):
+        self.cpu_topology(0)
+        self.ring(khz=2_750_000)
+        _, ring = self.clock_rows(22, {"tsc_khz": 2_290_118, "uncore": []})
+        self.assertEqual((ring["value"], ring["status"]), (None, "unavailable"))
+
+    def test_missing_stale_or_malformed_clocks_are_not_readings(self):
+        self.cpu_topology(0)
+        self.ring()
+        die = {"package": 0, "die": 0, "khz": 2_700_000}
+        good = {"tsc_khz": 2_290_118, "uncore": [die]}
+        for record, stamp in [(None, 0), (good, 71_999), (good, 80_001)] + [(bad, 78_000) for bad in (
+                {**good, "tsc_khz": True}, {**good, "tsc_khz": 2_290_118.5}, {**good, "tsc_khz": 99_999},
+                {**good, "tsc_khz": 10_000_001}, {**good, "uncore": {}}, {**good, "uncore": [die, die]},
+                {**good, "uncore": [{**die, "khz": 2_750_000}]}, {**good, "uncore": [{**die, "khz": 12_800_000}]},
+                {**good, "uncore": [{**die, "khz": 0}]}, {**good, "uncore": [{**die, "die": -1}]},
+                {**good, "uncore": [{**die, "extra": 1}]}, {**good, "extra": 1})]:
+            with self.subTest(record=record, stamp=stamp):
+                rows = self.clock_rows(22, record, stamp=stamp)
+                self.assertEqual([(r["label"], r["value"], r["status"]) for r in rows], [
+                    ("Base clock", None, "sampler_unavailable"), ("Ring clock", None, "sampler_unavailable")])
+                self.assertTrue(all("sampleMs" not in r for r in rows))
+        # The sampler gives no rate for an interval with a suspend. A ratio alone is not a clock then.
+        rows = self.clock_rows(22, {**good, "tsc_khz": None})
+        self.assertEqual([(r["value"], r["status"]) for r in rows], [(None, "unavailable")] * 2)
+
+    def test_only_cpus_whose_tsc_follows_the_base_clock_get_a_ratio(self):
+        from collector import base_ratio
+
+        intel = {"vendor_id": "GenuineIntel", "cpu family": "6"}
+        for model, name, expected in [
+            ("79", "Intel(R) Xeon(R) CPU E5-2696 v4 @ 2.20GHz", 22),
+            ("42", "Intel(R) Core(TM) i7-2600K CPU @ 3.40GHz", 34),
+            ("79", "Intel(R) Core(TM) i7-6900K CPU @ 3.20GHz", 32),
+            ("79", "Genuine Intel(R) CPU 0000", None),
+            ("94", "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz", None),  # Has its own crystal for the TSC.
+            ("26", "Intel(R) Core(TM) i7 CPU 920 @ 2.67GHz", None),  # 133 MHz base clock.
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(base_ratio({**intel, "model": model, "model name": name}), expected)
+        self.assertIsNone(base_ratio({**intel, "vendor_id": "AuthenticAMD", "model": "79",
+                                      "model name": "AMD Test @ 2.20GHz"}))
+        self.assertIsNone(base_ratio({}))
 
     def test_battery_prefers_direct_power_and_never_uses_advertised_ratings(self):
         self.put("class/power_supply/BAT0", type="Battery", status="Discharging", voltage_now=12_000_000,

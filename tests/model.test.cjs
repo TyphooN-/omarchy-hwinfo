@@ -68,6 +68,29 @@ test("only new RAPL service averages count and zero is a measurement", () => {
   }
 });
 
+test("base and ring clocks count each service sample once and only the base clock has decimals", () => {
+  const clock = (value, sampleMs, extra = {}) => model.snapshot(JSON.stringify(data(value, {
+    kind: "cpu_clock", method: "bus_clock", source: "TSC ÷ 22", sampleMs,
+    status: value === null ? "sampler_unavailable" : "", ...extra,
+  })));
+  const first = clock(104, 5000), next = clock(104.125, 10000);
+  assert.ok(first && next);
+  let stats = model.sampleStats(first, empty, 1);
+  for (const [tick, d] of [[2, first], [3, next], [4, next], [5, clock(null)]]) stats = model.sampleStats(d, stats, tick);
+  for (const view of ["electrical", "all"]) {
+    const r = model.table(next, stats, empty, view, false)[1];
+    assert.deepEqual([r.reading, r.lo, r.hi, r.mean, r.places, r.unit], [104.125, 104, 104.125, 104.0625, 2, "MHz"]);
+  }
+  assert.equal(model.table(next, stats, empty, "temperature", false).length, 0);
+  const ring = { method: "ring_clock", source: "intel_uncore_frequency/package_00_die_00 × base clock" };
+  assert.equal(model.table(clock(2810.53, 5000, ring), empty, empty, "electrical", false)[1].places, 0);
+  assert.ok(clock(2700, undefined, ring), "a direct reading has no service time");
+  for (const [value, stamp, extra] of [[104, -1], [104, 1.5], [104, "5000"], [null, 5000], [0, 5000],
+                                       [104, 5000, { kind: "power" }], [104, 5000, { method: "reading" }]]) {
+    assert.equal(clock(value, stamp, extra), null, JSON.stringify([value, stamp, extra]));
+  }
+});
+
 test("RAPL tenths reach every power column in both sensor views", () => {
   const sample = value => model.snapshot(JSON.stringify(data(value, { method: "rapl_service", sampleMs: 5000 })));
   const latest = sample(30.4);
@@ -160,6 +183,8 @@ test("CPU frequency shares the matching All row and has statistics in Electrical
   assert.deepEqual(plain(all.map(r => r.title)), ["Board", "Driver power", "Core 8", "Core 9 frequency", "GPU", "GPU clock"]);
   assert.deepEqual([all[2].reading, all[2].unit, all[2].hasPairedClock, all[2].pairedMHz], [42, "°C", true, 3567]);
   assert.deepEqual([all[2].clockMethod, all[2].clockSource, all[2].sharedClock], [clock.method, clock.source, true]);
+  assert.deepEqual(plain(view("cpu")), plain(all.slice(0, 4)));
+  assert.equal(view("cpu", true)[2].pairedMHz, -1);
   assert.equal(view("all", true)[2].pairedMHz, -1);
   clock.value = null;
   assert.equal(view("all")[2].pairedMHz, -1);
@@ -256,10 +281,19 @@ const eeprom = { address: "3-0050", type: "DDR4", manufacturer: "Micron", part: 
                  profiles: [{ kind: "xmp", number: 1, rate: 3200, cycles: [16, 18, 18, 36], mv: 1350 },
                             { kind: "jedec", number: 0, rate: 3200, cycles: [22, 22, 22, 52], mv: 1200 }] };
 const inventory = (memory, version = 1) => JSON.stringify({ version, memory });
+const names = ["CL", "tRCD", "tRP", "tRAS", "CR", "tCWL", "tRFC", "tREFI", "tWR", "tRTP", "tWTR", "tWTR_L", "tRRD",
+               "tRRD_L", "tFAW", "tCCD_L", "tCCD_WR_L", "tRDRDDR", "tRDRDDD", "tWRWRDR", "tWRWRDD", "tWRRDDR",
+               "tRDWRSR", "tRDWRDR", "tRDWRDD", "tCKE", "tXP", "tXPDLL", "tPRPDEN", "tMOD", "tMRD", "tZQoper",
+               "tZQCS", "tXSDLL"];
+const active = { channels: ["A", "B", "C", "D"], timings: Object.fromEntries(names.map((name, i) => [name, i + 10])),
+                 chips: { tWR: 20, tRTP: 10 }, below: { tFAW: 27 } };
+const controller = { status: "", undecoded: 0, sets: [active], grade: 2400, scrambling: true };
+const noController = { status: "unsupported", undecoded: 0, sets: [], grade: null, scrambling: null };
 
 test("memory details are validated strictly and never carry unexpected fields", () => {
   const good = { firmware: true, modules: [dimm, { ...dimm, slot: "DIMM_B1", configuredMv: 1350,
-                 manufacturer: "", manufacturerSource: "", ranks: null }], spd: [eeprom], spdUnreadable: 1 };
+                 manufacturer: "", manufacturerSource: "", ranks: null }], spd: [eeprom], spdUnreadable: 1,
+                 controller };
   assert.deepEqual(plain(model.memory(inventory(good))), good);
   const profile = eeprom.profiles[0];
   for (const bad of [
@@ -280,8 +314,77 @@ test("memory details are validated strictly and never carry unexpected fields", 
   assert.equal(model.memory(inventory(good, 2)), null);
 });
 
-test("modules view has no sensor rows and summarizes the inventory", () => {
-  assert.deepEqual(plain(model.table(data(2), empty, empty, "modules", false)), []);
+test("clock methods and controller states have display captions", () => {
+  const en = require("../i18n/en.json");
+  for (const key of [...model.methods.map(m => "methods." + m), "controller.unsupported",
+                     "controller.sampler_unavailable", "controller.undecoded"]) {
+    assert.ok(en[key]?.trim(), key);
+  }
+  assert.doesNotMatch(en["status.sampler_unavailable"], /package power/i);
+});
+
+test("active timings are validated strictly", () => {
+  const parse = c => model.memory(inventory({ firmware: false, modules: [], spd: [], spdUnreadable: 0, controller: c }));
+  const set = extra => ({ ...controller, sets: [{ ...active, ...extra }] });
+  for (const good of [controller, noController, { ...noController, status: "sampler_unavailable" },
+                      { ...noController, status: "undecoded", undecoded: 4 }, { ...controller, scrambling: false },
+                      { ...set({ below: {} }), grade: null }]) {
+    assert.deepEqual(plain(parse(good).controller), good);
+  }
+  const { CL, ...withoutCL } = active.timings;
+  for (const bad of [
+    null, { ...controller, status: "denied" }, { ...controller, status: "unsupported" }, { ...noController, status: "" },
+    { ...controller, scrambling: 1 }, { ...controller, undecoded: -1 }, { ...controller, grade: 0 },
+    { ...controller, seed: 1 }, { ...controller, grade: null }, set({ channels: [] }), set({ channels: ["A", 1] }),
+    set({ timings: withoutCL }), set({ timings: { ...active.timings, extra: 1 } }),
+    set({ timings: { ...active.timings, CL: -1 } }), set({ timings: { ...active.timings, CL: "16" } }),
+    set({ chips: { tWR: 20 } }), set({ below: { tFAW: active.timings.tFAW } }), set({ below: { serial: 27 } }),
+    set({ below: ["tFAW"] }), set({ below: [] }), set({ below: null }), set({ extra: 1 }),
+    { ...controller, sets: new Array(65).fill(active) },
+  ]) assert.equal(parse(bad), null, JSON.stringify(bad)?.slice(0, 160));
+});
+
+test("active timings lead with the usual four and list every other one once", () => {
+  assert.equal(model.primaryTimings(active), "10-11-12-13");
+  const rest = plain(model.otherTimings(active));
+  assert.deepEqual(rest.map(t => t.name), names.slice(4));
+  assert.deepEqual(rest[0], { name: "CR", clocks: 14 });
+  assert.deepEqual(plain(model.fastTimings(active)), [{ name: "tFAW", clocks: 24, minimum: 27 }]);
+});
+
+test("device views isolate CPU, graphics and system memory without matching by label", () => {
+  const mixed = data(24);
+  const board = mixed.groups[0];
+  board.kind = "board";
+  board.label = "CPU Graphics Memory";
+  const sensor = (id, kind, value) => ({ ...board.sensors[0], id, label: id, kind, value });
+  const group = (kind, id, ...sensors) => ({ id, label: id, detail: "mock", kind, sensors });
+  const dimm = sensor("DIMM", "temperature", 40);
+  mixed.groups.push(
+    group("cpu_power", "package0", sensor("package power", "power", 47.3)),
+    group("cpu", "coretemp", sensor("CPU temp", "temperature", 56)),
+    group("memory", "memory:dram", sensor("DRAM", "voltage", 1.35), dimm),
+    group("gpu", "card0", sensor("Memory", "temperature", 67), sensor("fan", "fan", 975)),
+    group("gpu", "card1", sensor("Memory", "clock", 875), sensor("Total GPU Power Draw", "power", 63)));
+  assert.ok(model.snapshot(JSON.stringify(mixed)));
+  const before = model.sampleStats(mixed, empty, 1);
+  dimm.value = 44;
+  const stats = model.sampleStats(mixed, before, 2);
+  const rows = (view, folds = empty) => plain(model.table(mixed, stats, folds, view, false));
+  const titles = (view, folds) => rows(view, folds).map(row => row.title);
+  assert.deepEqual(titles("cpu"), ["package0", "package power", "coretemp", "CPU temp"]);
+  assert.deepEqual(titles("graphics"), ["card0", "Memory", "fan", "card1", "Memory", "Total GPU Power Draw"]);
+  assert.deepEqual(titles("graphics", { card0: true }), ["card0", "card1", "Memory", "Total GPU Power Draw"]);
+  assert.deepEqual(titles("memory"), ["memory:dram", "DRAM", "DIMM"]);
+  assert.deepEqual(titles("memory", { "memory:dram": true }), ["memory:dram"]);
+  assert.deepEqual(rows("memory")[2], rows("all").find(r => r.title === "DIMM"));
+  assert.equal(rows("memory")[2].mean, 42);
+  assert.equal(titles("all")[0], board.label);
+  for (const view of ["cpu", "graphics", "memory"])
+    assert.deepEqual(plain(model.table(data(2), empty, empty, view, false)), []);
+});
+
+test("Memory summarizes the inventory independently of live sensors", () => {
   const same = { firmware: true, modules: [dimm, { ...dimm, slot: "DIMM_A2", sizeMiB: 8192 }], spd: [], spdUnreadable: 0 };
   assert.deepEqual(plain(model.memorySummary(same)), { count: 2, mib: 24576, type: "DDR4", configuredMts: 2495 });
   const mixed = { ...same, modules: [dimm, { ...dimm, type: "DDR5", configuredMts: 4800 }] };

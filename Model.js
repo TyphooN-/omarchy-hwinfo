@@ -4,8 +4,13 @@ var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature
                  fan: 0, clock: 0, cpu_clock: 0, percent: 0 }
 var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock"]
 var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
-               "hwinfo_profile", "rapl_service", "scaling_clock", "sum", "package_gpu"]
+               "hwinfo_profile", "rapl_service", "scaling_clock", "sum", "package_gpu", "bus_clock", "ring_clock"]
 var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable", "sampler_unavailable"]
+// The first four are written as one group, such as 16-18-18-38.
+var timingNames = ["CL", "tRCD", "tRP", "tRAS", "CR", "tCWL", "tRFC", "tREFI", "tWR", "tRTP", "tWTR", "tWTR_L", "tRRD",
+                   "tRRD_L", "tFAW", "tCCD_L", "tCCD_WR_L", "tRDRDDR", "tRDRDDD", "tWRWRDR", "tWRWRDD", "tWRRDDR",
+                   "tRDWRSR", "tRDWRDR", "tRDWRDD", "tCKE", "tXP", "tXPDLL", "tPRPDEN", "tMOD", "tMRD", "tZQoper",
+                   "tZQCS", "tXSDLL"]
 
 function boundedString(value, n) {
   return typeof value === "string" && value.length <= n
@@ -18,11 +23,14 @@ function validProfile(row) {
     && row.value === row.rawMv * row.scale / 1000
 }
 
-function validRaplService(row) {
+// The system services sample less often than the panel, so their readings carry a time.
+function validSampleTime(row) {
+  if (row.method === "bus_clock" || row.method === "ring_clock")
+    return row.kind === "cpu_clock" && (row.sampleMs === undefined || row.value !== null && inRange(row.sampleMs, 0, Infinity))
+  if (row.method !== "rapl_service") return row.sampleMs === undefined
   if (row.kind !== "power") return false
   if (row.value === null) return row.sampleMs === undefined
-  return Number.isSafeInteger(row.sampleMs) && row.sampleMs >= 0
-    && Number.isInteger(row.value * 10) && row.value >= 0 && row.value <= 10000
+  return inRange(row.sampleMs, 0, Infinity) && Number.isInteger(row.value * 10) && row.value >= 0 && row.value <= 10000
 }
 
 function snapshot(line) {
@@ -52,7 +60,7 @@ function snapshot(line) {
             || (r.sharedPolicy !== undefined && (r.kind !== "cpu_clock" || typeof r.sharedPolicy !== "boolean"))
             || ((r.method === "sum" || r.method === "package_gpu") && (r.kind !== "power" || r.value < 0))
             || (r.method === "hwinfo_profile" && !validProfile(r))
-            || (r.method === "rapl_service" && !validRaplService(r))) return null
+            || !validSampleTime(r)) return null
         seenRows[r.id] = true
       }
     }
@@ -75,15 +83,39 @@ function optionalNumber(value, low, high) {
   return value === null || inRange(value, low, high)
 }
 
+function validTimings(set) {
+  return hasFields(set, ["channels", "timings", "chips", "below"])
+    && Array.isArray(set.channels) && set.channels.length > 0 && set.channels.length <= 64
+    && set.channels.every(function(channel) { return boundedString(channel, 8) && channel.length > 0 })
+    && hasFields(set.timings, timingNames) && timingNames.every(function(name) { return inRange(set.timings[name], 0, 65535) })
+    && hasFields(set.chips, ["tWR", "tRTP"]) && inRange(set.chips.tWR, 1, 255) && inRange(set.chips.tRTP, 1, 255)
+    && set.below !== null && typeof set.below === "object" && !Array.isArray(set.below)
+    && Object.keys(set.below).every(function(name) {
+      return timingNames.indexOf(name) >= 0 && inRange(set.below[name], set.timings[name] + 1, 65535)
+    })
+}
+
+function validController(c) {
+  if (!hasFields(c, ["status", "undecoded", "sets", "grade", "scrambling"])
+      || ["", "unsupported", "sampler_unavailable", "undecoded"].indexOf(c.status) < 0
+      || !inRange(c.undecoded, 0, 64) || !Array.isArray(c.sets) || c.sets.length > 64
+      || (c.status === "") !== (c.sets.length > 0) || !optionalNumber(c.grade, 1, 65534)
+      || (c.scrambling !== null && typeof c.scrambling !== "boolean")) return false
+  return c.sets.every(function(set) {
+    return validTimings(set) && (c.grade !== null || Object.keys(set.below).length === 0)
+  })
+}
+
 function memory(line) {
   if (typeof line !== "string" || line.length > 1048576) return null
   try {
     var data = JSON.parse(line)
     if (!hasFields(data, ["version", "memory"]) || data.version !== 1) return null
     var m = data.memory
-    if (!hasFields(m, ["firmware", "modules", "spd", "spdUnreadable"]) || typeof m.firmware !== "boolean"
+    if (!hasFields(m, ["firmware", "modules", "spd", "spdUnreadable", "controller"]) || typeof m.firmware !== "boolean"
         || !Array.isArray(m.modules) || m.modules.length > 64 || (!m.firmware && m.modules.length)
-        || !Array.isArray(m.spd) || m.spd.length > 64 || !inRange(m.spdUnreadable, 0, 64 - m.spd.length)) return null
+        || !Array.isArray(m.spd) || m.spd.length > 64 || !inRange(m.spdUnreadable, 0, 64 - m.spd.length)
+        || !validController(m.controller)) return null
     var moduleLabels = ["slot", "bank", "type", "form", "manufacturer", "part"]
     var moduleFields = moduleLabels.concat(["sizeMiB", "ranks", "maxMts", "configuredMts", "configuredMv", "manufacturerSource"])
     if (!m.modules.every(function(d) {
@@ -128,6 +160,20 @@ function memorySummary(memory) {
 
 function timings(profile) { return profile.cycles.join("-") }
 
+function primaryTimings(set) {
+  return timingNames.slice(0, 4).map(function(name) { return set.timings[name] }).join("-")
+}
+
+function otherTimings(set) {
+  return timingNames.slice(4).map(function(name) { return { name: name, clocks: set.timings[name] } })
+}
+
+function fastTimings(set) {
+  return Object.keys(set.below).map(function(name) {
+    return { name: name, clocks: set.timings[name], minimum: set.below[name] }
+  })
+}
+
 function key(group, row) {
   return JSON.stringify([group.id, row.id])
 }
@@ -154,7 +200,7 @@ function sampleStats(data, previous, tick) {
       var fingerprint = provenance(row)
       var before = previous[id]
       if (!tracked(row)) return
-      var stamp = row.method === "rapl_service" ? row.sampleMs : undefined
+      var stamp = row.sampleMs
       var sameSource = before && before.fingerprint === fingerprint
       if (row.value === null || (sameSource && stamp !== undefined && stamp <= before.sampleMs)) {
         if (sameSource) output[id] = Object.assign({}, before, { tick: tick })
@@ -172,12 +218,21 @@ function sampleStats(data, previous, tick) {
   return output
 }
 
+// Device tabs use the collector's identity, not labels like "Memory clock" on a GPU.
+function matchesDevice(group, view) {
+  if (view === "cpu") return group.kind === "cpu" || group.kind === "cpu_power"
+  if (view === "graphics") return group.kind === "gpu"
+  if (view === "memory") return group.kind === "memory"
+  return true
+}
+
 function table(data, stats, collapsed, view, stale) {
   var rows = []
-  if (!data || view === "modules") return rows
+  if (!data) return rows
   data.groups.forEach(function(group) {
+    if (!matchesDevice(group, view)) return
     var paired = Object.create(null)
-    if (view === "all" && group.kind === "cpu") {
+    if ((view === "all" || view === "cpu") && group.kind === "cpu") {
       var temperatures = Object.create(null)
       group.sensors.forEach(function(row) {
         if (row.kind === "temperature") temperatures[row.id] = true
@@ -189,8 +244,9 @@ function table(data, stats, collapsed, view, stale) {
       })
     }
     var sensors = group.sensors.filter(function(row) {
-      if (view === "all") return paired[row.coreTempId] !== row
-      return view === "temperature" ? row.kind === "temperature" : electrical.indexOf(row.kind) >= 0
+      if (view === "temperature") return row.kind === "temperature"
+      if (view === "electrical") return electrical.indexOf(row.kind) >= 0
+      return paired[row.coreTempId] !== row
     })
     if (!sensors.length) return
     var folded = collapsed[group.id] === true
@@ -206,7 +262,8 @@ function table(data, stats, collapsed, view, stale) {
       var profiled = row.method === "hwinfo_profile"
       var frequency = paired[row.id]
       rows.push({ rowId: id, groupId: group.id, isGroup: false, folded: false, title: row.label,
-        detail: row.source, count: 0, unit: units[row.kind], places: decimals[row.kind],
+        detail: row.source, count: 0, unit: units[row.kind],
+        places: row.method === "bus_clock" ? 2 : decimals[row.kind],
         method: row.method,
         status: row.status, hasCurrent: !stale && row.value !== null, hasStats: Boolean(stat),
         hasPairedClock: Boolean(frequency), pairedMHz: frequency && !stale && frequency.value !== null ? frequency.value : -1,

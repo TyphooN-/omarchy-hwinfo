@@ -5,7 +5,7 @@ umask 077
 
 usage() {
   printf '%s\n' 'Usage: bash install.sh [--widget-only | --build-package DIRECTORY]' \
-    'By default, installs the Omarchy widget and its system package-power timer.' \
+    'By default, installs the Omarchy widget and its system sampler and memory timers.' \
     'The full install requires administrator authorization during setup.'
 }
 
@@ -23,7 +23,7 @@ esac
 (( EUID != 0 )) || fail 'run as the desktop user, not under sudo'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 id=typhoon.hwinfo
-unit=omarchy-hwinfo-rapl.timer
+units=(omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer)
 if ! version=$(jq -er --arg id "$id" 'select(.id==$id) | .version | strings' "$root/manifest.json") ||
    [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   fail 'invalid source manifest'
@@ -48,7 +48,9 @@ build_package() {
   work=$(mktemp -d -- "${TMPDIR:-/tmp}/omarchy-hwinfo-build.XXXXXX")
   mkdir -- "$work/packages" "$work/build" "$work/logs"
   install -m0644 -- "$root/packaging/arch/PKGBUILD" "$root/packaging/rapl-sampler.c" \
+    "$root/packaging/memory-reader.c" "$root/packaging/record.h" \
     "$root/packaging/omarchy-hwinfo-rapl.service" "$root/packaging/omarchy-hwinfo-rapl.timer" \
+    "$root/packaging/omarchy-hwinfo-memory.service" "$root/packaging/omarchy-hwinfo-memory.timer" \
     "$root/packaging/omarchy-hwinfo-rapl.conf" "$root/LICENSE" "$work/"
   (cd -- "$work"; PKGDEST="$work/packages" BUILDDIR="$work/build" SRCDEST="$work" \
     LOGDEST="$work/logs" makepkg --noconfirm --holdver)
@@ -60,6 +62,18 @@ build_package() {
   archive=${files[0]}
   package_identity=$(pacman -Qp -- "$archive")
   [[ $package_identity == "omarchy-hwinfo-rapl $version-"* ]] || fail 'widget and package versions do not match'
+}
+
+activate_timers() {
+  local unit
+  sudo -- /usr/bin/systemctl enable --now "${units[@]}" || return 1
+  for unit in "${units[@]}"; do
+    systemctl is-enabled --quiet "$unit" || return 1
+    systemctl is-active --quiet "$unit" && continue
+    # systemd skips the memory timer on computers without a supported controller.
+    [[ $unit == omarchy-hwinfo-memory.timer &&
+       $(systemctl show --property=ConditionResult --value "$unit") == no ]] || return 1
+  done
 }
 
 if [[ $mode == build ]]; then
@@ -120,13 +134,10 @@ if [[ $mode == full ]]; then
   require sudo
   require systemctl
   build_package
-  printf '%s\n' 'Installing a confined system sampler. It shares rounded package watts locally; raw counters stay protected.'
+  printf '%s\n' 'Installing confined system readers. They share rounded package watts, clocks and memory timings locally; raw counters stay protected.'
   sudo -- /usr/bin/pacman -U -- "$archive"
   [[ $(pacman -Q -- omarchy-hwinfo-rapl) == "$package_identity" ]] || fail 'installed sampler package does not match the build'
-  if ! sudo -- /usr/bin/systemctl enable --now "$unit" ||
-     ! systemctl is-enabled --quiet "$unit" || ! systemctl is-active --quiet "$unit"; then
-    fail 'sampler package installed, but its timer is not enabled and active; widget unchanged'
-  fi
+  activate_timers || fail 'sampler package installed, but its timers are not enabled and active; widget unchanged'
 fi
 
 if $changed; then

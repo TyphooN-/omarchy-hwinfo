@@ -1,0 +1,81 @@
+[Unit]
+Description=Omarchy Hardware Sensors memory controller timings
+# The first memory channel of a Xeon E5. The reader then checks for the exact device.
+ConditionPathExists=|/sys/bus/pci/devices/0000:7f:14.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:ff:14.0
+
+[Service]
+Type=oneshot
+User=omarchy-hwinfo
+Group=omarchy-hwinfo
+RootDirectory=/usr/lib/omarchy-hwinfo/memory-root
+ExecStart=/memory-reader
+MountAPIVFS=no
+# PrivateNetwork otherwise mounts a full sysfs even with MountAPIVFS=no.
+BindReadOnlyPaths=/usr/lib/omarchy-hwinfo/memory-root/sys:/sys:norbind
+RuntimeDirectory=omarchy-hwinfo
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+TimeoutStartSec=8s
+TimeoutStopSec=2s
+LimitCORE=0
+# Log failures, not every run.
+SyslogLevel=warning
+LogLevelMax=notice
+
+# systemd opens the PCI functions of the memory channels read-only, before it drops its
+# privileges, and names each file after its bus. \x3a is a colon. The reader has no capability.
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a13.2/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a13.3/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a13.4/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a13.5/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a14.0/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a14.1/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a14.2/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a14.3/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a15.0/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a15.1/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a16.2/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a16.3/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a16.4/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a16.5/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a17.0/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a17.1/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a17.2/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3a7f\x3a17.3/config:7f:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a13.2/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a13.3/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a13.4/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a13.5/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a14.0/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a14.1/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a14.2/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a14.3/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a15.0/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a15.1/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a16.2/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a16.3/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a16.4/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a16.5/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a17.0/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a17.1/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a17.2/config:ff:read-only,graceful
+OpenFile=/sys/bus/pci/devices/0000\x3aff\x3a17.3/config:ff:read-only,graceful
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictAddressFamilies=none
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @network-io @debug @raw-io open_by_handle_at name_to_handle_at
+SystemCallErrorNumber=EPERM

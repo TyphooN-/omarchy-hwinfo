@@ -25,10 +25,13 @@ Ui.KeyboardPanel {
   readonly property int cellWidth: Math.min(Commons.Style.space(84), Math.floor(contentWidth * 0.125))
   readonly property int rowHeight: Math.max(Commons.Style.space(38), Commons.Style.font.body + Commons.Style.font.caption + 8)
   readonly property bool compact: cellWidth < Commons.Style.space(65)
-  readonly property bool showModules: sensorView === "modules"
+  readonly property bool showMemory: sensorView === "memory"
+  readonly property var views: ["electrical", "temperature", "all", "memory", "cpu", "graphics"]
   readonly property var memoryTotals: memoryData ? Model.memorySummary(memoryData) : null
+  readonly property var controller: memoryData ? memoryData.controller : null
   readonly property bool hasProfile: latest !== null && latest.groups.some(function(group) {
-    return group.sensors.some(function(row) { return row.method === "hwinfo_profile" })
+    return Model.matchesDevice(group, root.sensorView)
+      && group.sensors.some(function(row) { return row.method === "hwinfo_profile" })
   })
   readonly property string collectorPath: {
     var url = Qt.resolvedUrl("collector.py").toString()
@@ -43,7 +46,7 @@ Ui.KeyboardPanel {
   function toggleSize() { compactSize = !compactSize }
 
   function requestMemory() {
-    if (!open || !showModules || memoryRequested || memoryFailed) return
+    if (!open || !showMemory || memoryRequested || memoryFailed) return
     if (collectorPath) memoryRequested = true
     else memoryFailed = true
   }
@@ -57,7 +60,7 @@ Ui.KeyboardPanel {
     return mts ? strings.t("memoryMts").arg(Commons.I18n.formatNumber(mts, 0)) : strings.t("memoryUnavailable")
   }
 
-  onShowModulesChanged: requestMemory()
+  onShowMemoryChanged: requestMemory()
 
   function updateTable() {
     Model.sync(telemetry, Model.table(latest, stats, collapsed, sensorView, failure !== ""))
@@ -164,16 +167,17 @@ Ui.KeyboardPanel {
   }
 
   component ViewButton: Ui.Button {
-    required property string viewKey
-    text: strings.t(viewKey)
+    required property string modelData
+    text: strings.t(modelData)
+    horizontalPadding: Commons.Style.space(root.compact ? 3 : 5)
     foreground: root.fg
     focusable: true
-    selected: root.sensorView === viewKey
+    selected: root.sensorView === modelData
     Accessible.role: Accessible.PageTab
     Accessible.name: text
     Accessible.selected: selected
     Accessible.onPressAction: clicked()
-    onClicked: root.selectView(viewKey)
+    onClicked: root.selectView(modelData)
   }
 
   component MemoryLabel: Label {
@@ -204,8 +208,17 @@ Ui.KeyboardPanel {
 
     function scrollToStart() {
       list.currentIndex = -1
-      list.positionViewAtBeginning()
-      moduleList.contentY = 0
+      scrollToEdge(false)
+    }
+    function scrollToEdge(end) {
+      // Qt's positionViewAt… calls ignore a footer-only list (inventory without sensors).
+      if (!list.count) list.contentY = list.originY + (end ? Math.max(0, list.contentHeight - list.height) : 0)
+      else if (end) list.positionViewAtEnd()
+      else list.positionViewAtBeginning()
+    }
+    function scrollBy(distance) {
+      var start = list.originY
+      list.contentY = Math.max(start, Math.min(list.contentY + distance, start + list.contentHeight - list.height))
     }
     function stepGroup(direction) {
       var index = list.currentIndex
@@ -214,33 +227,46 @@ Ui.KeyboardPanel {
         if (!telemetry.get(i).isGroup) continue
         list.currentIndex = i
         list.positionViewAtIndex(i, ListView.Contain)
-        return
+        return true
       }
+      return false
     }
     function focusGroups() {
-      if (root.showModules) {
-        moduleList.forceActiveFocus(Qt.ShortcutFocusReason)
-        return
-      }
-      if (!telemetry.count) return
+      if (!list.activeFocusOnTab) return
       list.forceActiveFocus(Qt.ShortcutFocusReason)
       if (list.currentIndex < 0) pane.stepGroup(1)
     }
     function toolbarButtons() {
-      return [electrical, temperature, allSensors, modules, sizeButton, reset].filter(function(button) { return button.enabled })
+      var buttons = []
+      for (var i = 0; i < tabs.count; ++i) buttons.push(tabs.itemAt(i))
+      buttons.push(sizeButton)
+      if (reset.enabled) buttons.push(reset)
+      return buttons
+    }
+    Keys.onPressed: function(event) {
+      if (event.key === Qt.Key_PageUp) pane.scrollBy(-list.height)
+      else if (event.key === Qt.Key_PageDown) pane.scrollBy(list.height)
+      else if (event.key === Qt.Key_Home) pane.scrollToEdge(false)
+      else if (event.key === Qt.Key_End) pane.scrollToEdge(true)
+      else return
+      event.accepted = true
     }
     onCloseRequested: root.close()
     onMoveRequested: function(dx, dy) {
-      if (!dy) return
-      if (root.showModules) moduleList.contentY = Math.max(0,
-        Math.min(moduleList.contentY + dy * root.rowHeight, moduleList.contentHeight - moduleList.height))
-      else if (list.activeFocus) pane.stepGroup(dy)
-      else list.contentY = Math.max(0, Math.min(list.contentY + dy * root.rowHeight, list.contentHeight - list.height))
+      if (dx) {
+        var next = (root.views.indexOf(root.sensorView) + dx + root.views.length) % root.views.length
+        root.selectView(root.views[next])
+        if (tabs.itemAt(next) && pane.toolbarButtons().some(function(button) { return button.activeFocus }))
+          tabs.itemAt(next).forceActiveFocus(Qt.ShortcutFocusReason)
+      } else {
+        // After the last DRAM group, keep the inventory reachable with arrows.
+        if (list.activeFocus && (pane.stepGroup(dy) || !root.showMemory)) return
+        pane.scrollBy(dy * root.rowHeight)
+      }
     }
     onTabRequested: function(direction) {
       var targets = pane.toolbarButtons()
-      if (root.showModules) targets.push(moduleList)
-      else if (telemetry.count) targets.push(list)
+      if (list.activeFocusOnTab) targets.push(list)
       var index = targets.findIndex(function(target) { return target.activeFocus })
       var next = index < 0 ? (direction > 0 ? 0 : targets.length - 1)
                            : (index + direction + targets.length) % targets.length
@@ -257,12 +283,10 @@ Ui.KeyboardPanel {
     }
     onTextKey: function(text, modifiers) {
       if (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
-      if (text === "1") root.selectView("electrical")
-      else if (text === "2") root.selectView("temperature")
-      else if (text === "3") root.selectView("all")
-      else if (text === "4") root.selectView("modules")
+      var index = Number(text) - 1
+      if (index >= 0 && index < root.views.length) root.selectView(root.views[index])
       else if (text.toLowerCase() === "s") root.toggleSize()
-      else if (!root.showModules && text.toLowerCase() === "r") root.resetStats()
+      else if (reset.enabled && text.toLowerCase() === "r") root.resetStats()
       else if (text.toLowerCase() === "g") pane.focusGroups()
     }
 
@@ -281,7 +305,7 @@ Ui.KeyboardPanel {
           font.bold: true
         }
         Label {
-          text: strings.t(root.showModules ? "modulesSubtitle" : "subtitle")
+          text: strings.t(root.showMemory ? "memorySubtitle" : "subtitle")
           Layout.fillWidth: true
           color: root.muted
           font.pixelSize: Commons.Style.font.caption
@@ -291,84 +315,80 @@ Ui.KeyboardPanel {
       Flow {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        spacing: Commons.Style.space(4)
-        ViewButton {
-          id: electrical
-          viewKey: "electrical"
-          KeyNavigation.tab: temperature
-          KeyNavigation.backtab: root.showModules ? moduleList : (telemetry.count ? list : (reset.enabled ? reset : sizeButton))
+        spacing: Commons.Style.space(root.compact ? 2 : 4)
+        Repeater {
+          id: tabs
+          model: root.views
+          delegate: ViewButton {}
         }
-        ViewButton {
-          id: temperature
-          viewKey: "temperature"
-          KeyNavigation.tab: allSensors
-        }
-        ViewButton {
-          id: allSensors
-          viewKey: "all"
-          KeyNavigation.tab: modules
-        }
-        ViewButton {
-          id: modules
-          viewKey: "modules"
-          KeyNavigation.tab: sizeButton
-        }
-        Ui.Button {
-          id: sizeButton
-          text: strings.t(root.compactSize ? "expandPanel" : "compactPanel")
-          tooltipText: strings.t(root.compactSize ? "expandPanelTip" : "compactPanelTip")
-          foreground: root.fg
-          focusable: true
-          bordered: true
-          Accessible.role: Accessible.Button
-          Accessible.name: text
-          Accessible.description: tooltipText
-          Accessible.onPressAction: clicked()
-          KeyNavigation.tab: root.showModules ? moduleList : (reset.enabled ? reset : (telemetry.count ? list : electrical))
-          onClicked: root.toggleSize()
-        }
-        Ui.Button {
-          id: reset
-          text: strings.t("reset")
-          tooltipText: strings.t("resetTip")
-          foreground: root.fg
-          focusable: true
-          visible: !root.showModules
-          enabled: visible && root.latest !== null && !root.failure
-          opacity: enabled ? 1 : 0.5
-          bordered: true
-          KeyNavigation.tab: telemetry.count ? list : electrical
-          onClicked: root.resetStats()
+        Row {
+          spacing: Commons.Style.space(4)
+          Ui.Button {
+            id: sizeButton
+            text: strings.t(root.compactSize ? "expandPanel" : "compactPanel")
+            tooltipText: strings.t(root.compactSize ? "expandPanelTip" : "compactPanelTip")
+            foreground: root.fg
+            focusable: true
+            bordered: true
+            Accessible.role: Accessible.Button
+            Accessible.name: text
+            Accessible.description: tooltipText
+            Accessible.onPressAction: clicked()
+            KeyNavigation.tab: reset.enabled ? reset : (list.activeFocusOnTab ? list : tabs.itemAt(0))
+            onClicked: root.toggleSize()
+          }
+          Ui.Button {
+            id: reset
+            text: strings.t("reset")
+            tooltipText: strings.t("resetTip")
+            foreground: root.fg
+            focusable: true
+            enabled: telemetry.count > 0 && !root.failure
+            opacity: enabled ? 1 : 0.5
+            bordered: true
+            KeyNavigation.tab: list.activeFocusOnTab ? list : tabs.itemAt(0)
+            onClicked: root.resetStats()
+          }
         }
       }
 
-      Rectangle {
+      // Keep column titles fixed in sensor views. In Memory they scroll away
+      // with the live readings, so they don't label the inventory below.
+      Loader {
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.max(Commons.Style.space(26), Commons.Style.font.caption + 8)
-        visible: !root.showModules
-        color: Qt.alpha(root.fg, 0.065)
-        RowLayout {
-          anchors.fill: parent
-          anchors.leftMargin: Commons.Style.space(8)
-          anchors.rightMargin: Commons.Style.space(14)
-          spacing: 0
-          Label {
-            Layout.fillWidth: true
-            text: strings.t("sensor")
-            color: root.muted
-            font.pixelSize: Commons.Style.font.caption
-            font.bold: true
-          }
-          Repeater {
-            model: ["current", "minimum", "maximum", "average"]
+        active: !root.showMemory
+        visible: active
+        sourceComponent: columns
+      }
+      Component {
+        id: columns
+        Rectangle {
+          width: list.width
+          implicitHeight: Math.max(Commons.Style.space(26), Commons.Style.font.caption + 8)
+          color: Qt.alpha(root.fg, 0.065)
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Commons.Style.space(8)
+            anchors.rightMargin: Commons.Style.space(14)
+            spacing: 0
             Label {
-              required property string modelData
-              Layout.preferredWidth: root.cellWidth
-              text: strings.t(modelData)
-              color: modelData === "current" ? root.fg : root.muted
-              horizontalAlignment: Text.AlignRight
+              Layout.fillWidth: true
+              text: strings.t("sensor")
+              color: root.muted
               font.pixelSize: Commons.Style.font.caption
               font.bold: true
+            }
+            Repeater {
+              model: ["current", "minimum", "maximum", "average"]
+              Label {
+                required property string modelData
+                Layout.preferredWidth: root.cellWidth
+                text: strings.t(modelData)
+                color: modelData === "current" ? root.fg : root.muted
+                horizontalAlignment: Text.AlignRight
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+              }
             }
           }
         }
@@ -377,10 +397,9 @@ Ui.KeyboardPanel {
       Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        visible: !root.showModules
-        // Rows all have the same height. Size to their full count rather than
-        // the ListView's current viewport so only overflow needs scrolling.
-        Layout.preferredHeight: telemetry.count > 0 ? telemetry.count * root.rowHeight
+        Layout.preferredHeight: root.showMemory || telemetry.count > 0
+          ? telemetry.count * root.rowHeight + (list.headerItem ? list.headerItem.height : 0)
+            + (list.footerItem ? list.footerItem.height : 0)
           : Math.max(root.rowHeight * 2, emptyState.implicitHeight + Commons.Style.space(16))
 
         ListView {
@@ -391,8 +410,10 @@ Ui.KeyboardPanel {
           model: telemetry
           reuseItems: true
           keyNavigationEnabled: false
-          activeFocusOnTab: telemetry.count > 0
-          KeyNavigation.tab: electrical
+          header: root.showMemory && telemetry.count ? columns : null
+          footer: root.showMemory ? memoryDetails : null
+          activeFocusOnTab: root.showMemory || telemetry.count > 0
+          KeyNavigation.tab: tabs.itemAt(0)
           KeyNavigation.backtab: reset.enabled ? reset : sizeButton
           currentIndex: -1
           boundsBehavior: Flickable.StopAtBounds
@@ -437,6 +458,7 @@ Ui.KeyboardPanel {
             height: root.rowHeight
             readonly property bool groupFocused: isGroup && list.activeFocus && index === list.currentIndex
             readonly property bool profiled: method === "hwinfo_profile"
+            readonly property bool packageClock: method === "bus_clock" || method === "ring_clock"
             readonly property string clockCaption: !hasPairedClock ? "" : pairedMHz < 0 ? strings.t("clockUnavailable")
               : strings.t(sharedClock ? (clockMethod === "scaling_clock" ? "clockSharedScaling" : "clockShared")
                 : (clockMethod === "scaling_clock" ? "clockScaling" : "clockMHz")).arg(Commons.I18n.formatNumber(pairedMHz, 0))
@@ -491,8 +513,9 @@ Ui.KeyboardPanel {
                     entry.profileInput
                   ].filter(Boolean).join(" · ") : entry.hasPairedClock ? entry.clockCaption : [
                     entry.status ? strings.t("status." + (root.compact && entry.status === "sampler_unavailable"
-                      ? "sampler_unavailable_short" : entry.status)) : entry.methodCaption,
-                    root.compact ? entry.unit : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
+                      ? "sampler_unavailable_short" : entry.status))
+                      : entry.method === "bus_clock" && !root.compact ? entry.detail : entry.methodCaption,
+                    root.compact ? entry.unit : entry.packageClock ? "" : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
                   ].filter(Boolean).join(" · ")
                   font.pixelSize: Commons.Style.font.caption
                   color: root.muted
@@ -537,41 +560,20 @@ Ui.KeyboardPanel {
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
           color: root.muted
-          visible: telemetry.count === 0
-          text: strings.t(root.failure || (!root.latest ? "waiting" : root.sensorView === "all" ? "empty"
-            : root.sensorView === "temperature" ? "emptyTemperature" : "emptyElectrical"))
+          visible: !root.showMemory && telemetry.count === 0
+          text: strings.t(root.failure || (!root.latest ? "waiting" : root.sensorView === "cpu" ? "emptyCpu"
+            : root.sensorView === "graphics" ? "emptyGraphics" : root.sensorView === "temperature" ? "emptyTemperature"
+            : root.sensorView === "electrical" ? "emptyElectrical" : "empty"))
         }
       }
 
-      Flickable {
-        id: moduleList
-        objectName: "moduleDetails"
-        readonly property bool mirrored: LayoutMirroring.enabled
-        visible: root.showModules
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        Layout.preferredHeight: moduleRows.implicitHeight
-        contentWidth: width
-        contentHeight: moduleRows.implicitHeight
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        activeFocusOnTab: root.showModules
-        KeyNavigation.tab: electrical
-        KeyNavigation.backtab: sizeButton
-        Accessible.role: Accessible.Pane
-        Accessible.name: strings.t("modules")
-        Controls.ScrollBar.vertical: Controls.ScrollBar {
-          // Same docking and overflow-only visibility as the sensor table.
-          x: moduleList.mirrored ? 0 : moduleList.width - width
-          policy: moduleList.contentHeight > moduleList.height + 0.5 ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
-          width: Commons.Style.space(7)
-          contentItem: Rectangle { radius: width / 2; color: Qt.alpha(root.fg, 0.35) }
-        }
-
+      Component {
+        id: memoryDetails
         ColumnLayout {
-          id: moduleRows
-          x: moduleList.mirrored ? Commons.Style.space(10) : 0
-          width: Math.max(0, moduleList.width - Commons.Style.space(10))
+          x: list.mirrored ? Commons.Style.space(10) : 0
+          width: Math.max(0, list.width - Commons.Style.space(10))
+          Accessible.role: Accessible.Pane
+          Accessible.name: strings.t("memory")
           spacing: Commons.Style.space(6)
           MemoryLabel {
             visible: !root.memoryData
@@ -596,7 +598,68 @@ Ui.KeyboardPanel {
             visible: !!root.memoryTotals && root.memoryTotals.configuredMts > 0 && /^DDR[2-5]?$/.test(root.memoryTotals.type)
             text: root.memoryTotals ? strings.t("memoryClock").arg(Commons.I18n.formatNumber(root.memoryTotals.configuredMts / 2, 1)) : ""
           }
-          MemoryLabel { text: strings.t("memoryActiveTimings") }
+          MemoryLabel {
+            visible: !!text
+            text: root.controller && root.controller.status ? strings.t("controller." + root.controller.status) : ""
+          }
+          MemoryLabel {
+            visible: !!root.controller && (!root.controller.status || root.controller.scrambling !== null)
+            text: strings.t(!root.controller || root.controller.scrambling === null ? "controller.scramblingUnknown"
+              : root.controller.scrambling ? "controller.scramblingOn" : "controller.scramblingOff")
+          }
+          MemoryLabel {
+            visible: !!root.controller && !root.controller.status && root.controller.undecoded > 0
+            text: visible ? strings.tn("controller.partial", root.controller.undecoded)
+              .arg(Commons.I18n.formatNumber(root.controller.undecoded, 0)) : ""
+          }
+          Repeater {
+            model: root.controller ? root.controller.sets : []
+            ColumnLayout {
+              id: channelSet
+              required property var modelData
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(4)
+              MemoryBand { text: strings.t("controller.channels").arg(channelSet.modelData.channels.join(", ")) }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                color: root.fg
+                text: strings.t("controller.primary").arg(Model.primaryTimings(channelSet.modelData))
+              }
+              GridLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: Commons.Style.space(8)
+                columns: Math.max(1, Math.min(5, Math.floor(width / Commons.Style.space(126))))
+                uniformCellWidths: true
+                columnSpacing: Commons.Style.space(6)
+                rowSpacing: Commons.Style.space(3)
+                Repeater {
+                  model: Model.otherTimings(channelSet.modelData)
+                  MemoryLabel {
+                    required property var modelData
+                    readonly property string cycles: Commons.I18n.formatNumber(modelData.clocks, 0)
+                    text: modelData.name === "CR" ? strings.t("controller.rate").arg(cycles)
+                      : strings.t("controller.timing").arg(modelData.name).arg(cycles)
+                  }
+                }
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                text: strings.t("controller.chips").arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tWR, 0))
+                  .arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tRTP, 0))
+              }
+              Repeater {
+                model: Model.fastTimings(channelSet.modelData)
+                MemoryLabel {
+                  required property var modelData
+                  Layout.leftMargin: Commons.Style.space(8)
+                  color: Commons.Color.accent
+                  text: root.controller ? strings.t("controller.below").arg(root.controller.grade).arg(modelData.name)
+                    .arg(Commons.I18n.formatNumber(modelData.clocks, 0))
+                    .arg(Commons.I18n.formatNumber(modelData.minimum, 0)) : ""
+                }
+              }
+            }
+          }
 
           Repeater {
             model: root.memoryData ? root.memoryData.modules : []
@@ -676,7 +739,7 @@ Ui.KeyboardPanel {
       }
 
       ColumnLayout {
-        visible: !root.showModules
+        visible: telemetry.count > 0 || !!root.failure || Boolean(root.latest && root.latest.truncated)
         Layout.fillWidth: true
         spacing: Commons.Style.space(2)
         Label {
@@ -689,6 +752,7 @@ Ui.KeyboardPanel {
         }
         Label {
           Layout.fillWidth: true
+          visible: telemetry.count > 0
           text: strings.t("sessionNote")
           wrapMode: Text.WordWrap
           color: root.muted
@@ -696,7 +760,7 @@ Ui.KeyboardPanel {
         }
         Label {
           Layout.fillWidth: true
-          visible: root.sensorView !== "temperature"
+          visible: telemetry.count > 0 && !root.showMemory && root.sensorView !== "temperature"
           text: strings.t("powerNote")
           wrapMode: Text.WordWrap
           color: root.muted

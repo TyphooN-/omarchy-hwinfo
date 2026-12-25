@@ -14,15 +14,20 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <x86intrin.h>
+
+#include "record.h"
 
 #define POWERCAP_TREE "/sys/devices/virtual/powercap"
-#define OUTPUT_DIR "/run/omarchy-hwinfo"
-#define DIRECTORY_FLAGS (O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+#define UNCORE_TREE "/sys/devices/system/cpu/intel_uncore_frequency"
 #define MAX_ZONES 32
 #define MAX_DIRECTORY_ENTRIES 256
 #define SAMPLE_MS 2000
 #define MAX_INTERVAL_MS 4000
 #define MAX_WATTS 10000
+/* Linux reports the seven-bit uncore multiplier times a nominal 100 MHz. */
+#define RATIO_KHZ 100000
+#define MAX_RATIO 127
 
 static const char *const controllers[] = {"intel-rapl", "intel-rapl-mmio", "intel-rapl-tpmi", "amd-rapl"};
 
@@ -35,12 +40,18 @@ struct zone {
     int64_t start_ms;
 };
 
-static int64_t boot_millis(void)
+struct tick {
+    uint64_t cycles;
+    int64_t raw_ns;
+    int64_t boot_ms;
+};
+
+static bool readonly_sysfs(int fd)
 {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
-        return -1;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    struct statfs fs;
+    struct statvfs flags;
+    return fstatfs(fd, &fs) == 0 && fs.f_type == SYSFS_MAGIC &&
+           fstatvfs(fd, &flags) == 0 && (flags.f_flag & ST_RDONLY);
 }
 
 static bool read_line(int directory, const char *name, char *line, size_t size)
@@ -174,22 +185,10 @@ static bool delta_deciwatts(uint64_t before, uint64_t after, uint64_t top, int64
 
 static int finish_zones(int output, const struct zone *zones, size_t count, int64_t sampled_ms)
 {
-    if (sampled_ms < 0)
+    struct record record;
+    if (sampled_ms < 0 || !record_start(&record, output, ".power.json.pending", "power.json"))
         return 1;
-    /* One systemd worker. A crash can leave only this service-owned temp name. */
-    const char *pending = ".power.json.pending";
-    if (unlinkat(output, pending, 0) < 0 && errno != ENOENT)
-        return 1;
-    int fd = openat(output, pending, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return 1;
-    FILE *stream = fdopen(fd, "w");
-    if (!stream) {
-        close(fd);
-        unlinkat(output, pending, 0);
-        return 1;
-    }
-    fprintf(stream, "{\"version\":1,\"sampled_ms\":%" PRId64 ",\"zones\":[", sampled_ms);
+    fprintf(record.stream, "{\"version\":1,\"sampled_ms\":%" PRId64 ",\"zones\":[", sampled_ms);
     const char *separator = "";
     for (size_t i = 0; i < count; ++i) {
         const struct zone *zone = &zones[i];
@@ -204,18 +203,137 @@ static int finish_zones(int output, const struct zone *zones, size_t count, int6
         int64_t end_ms = boot_millis();
         if (end_ms < 0 || !delta_deciwatts(zone->energy, after, top, end_ms - zone->start_ms, &tenths))
             continue;
-        fprintf(stream, "%s{\"zone\":\"%s\",\"name\":\"%s\",\"watts\":%u.%u}",
+        fprintf(record.stream, "%s{\"zone\":\"%s\",\"name\":\"%s\",\"watts\":%u.%u}",
                 separator, zone->id, zone->name, tenths / 10, tenths % 10);
         separator = ",";
     }
-    fputs("]}\n", stream);
-    bool written = fflush(stream) == 0 && !ferror(stream) && fchmod(fd, 0644) == 0;
-    int closed = fclose(stream);
-    if (!written || closed != 0 || renameat(output, pending, output, "power.json") != 0) {
-        unlinkat(output, pending, 0);
-        return 1;
+    fputs("]}\n", record.stream);
+    return record_finish(&record);
+}
+
+static bool read_tick(struct tick *tick)
+{
+    *tick = (struct tick){0};
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        struct timespec ts;
+        int64_t boot_ms = boot_millis();
+        uint64_t before = __rdtsc();
+        if (boot_ms < 0 || clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0)
+            return false;
+        uint64_t between = __rdtsc() - before;
+        /* An interruption between the two clocks would skew the rate. */
+        if (between > 20000)
+            continue;
+        tick->cycles = before + between / 2;
+        tick->raw_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        tick->boot_ms = boot_ms;
+        return true;
     }
-    return 0;
+    return false;
+}
+
+/* The raw clock runs at the rate that the kernel measured for the TSC at boot,
+ * so this recovers that rate without access to the kernel log. 0 means unknown.
+ */
+static uint64_t tsc_khz(const struct tick *start, const struct tick *end)
+{
+    int64_t elapsed = end->raw_ns - start->raw_ns;
+    /* Only the boot clock counts suspend, which may also stop or reset the TSC. */
+    int64_t asleep_ms = end->boot_ms - start->boot_ms - elapsed / 1000000;
+    /* BOOTTIME drives the sleep. NTP can slew it slightly relative to MONOTONIC_RAW. */
+    if (!start->cycles || end->cycles <= start->cycles || asleep_ms > 50 ||
+        end->boot_ms - start->boot_ms < SAMPLE_MS || elapsed < (int64_t)(SAMPLE_MS - 5) * 1000000 ||
+        elapsed > (int64_t)MAX_INTERVAL_MS * 1000000)
+        return 0;
+    uint64_t cycles = end->cycles - start->cycles;
+    uint64_t ns = (uint64_t)elapsed;
+    if (cycles > ns * 10)  /* No CPU has a 10 GHz TSC. This also bounds the product below. */
+        return 0;
+    return (cycles * 1000000 + ns / 2) / ns;
+}
+
+static const char *domain_number(const char *text, unsigned *value)
+{
+    size_t n = strspn(text, "0123456789");
+    if (n < 2 || n > 4)
+        return NULL;
+    *value = 0;
+    for (size_t i = 0; i < n; ++i)
+        *value = *value * 10 + (unsigned)(text[i] - '0');
+    return text + n;
+}
+
+static bool uncore_domain(const char *name, unsigned *package, unsigned *die)
+{
+    const char *rest = strncmp(name, "package_", 8) == 0 ? domain_number(name + 8, package) : NULL;
+    rest = rest && strncmp(rest, "_die_", 5) == 0 ? domain_number(rest + 5, die) : NULL;
+    return rest && *rest == '\0';
+}
+
+static void write_uncore(FILE *stream, int tree)
+{
+    int fd = tree < 0 ? -1 : openat(tree, ".", DIRECTORY_FLAGS);
+    DIR *directory = fd < 0 ? NULL : fdopendir(fd);
+    if (!directory) {
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+    unsigned count = 0;
+    for (unsigned seen = 0; seen < MAX_DIRECTORY_ENTRIES && count < MAX_ZONES; ++seen) {
+        struct dirent *entry = readdir(directory);
+        if (!entry)
+            break;
+        unsigned package, die;
+        uint64_t khz;
+        if (!uncore_domain(entry->d_name, &package, &die))
+            continue;
+        int domain = openat(fd, entry->d_name, DIRECTORY_FLAGS);
+        if (domain < 0)
+            continue;
+        bool valid = read_number(domain, "current_freq_khz", &khz);
+        close(domain);
+        if (!valid || khz == 0 || khz % RATIO_KHZ != 0 || khz > MAX_RATIO * RATIO_KHZ)
+            continue;
+        fprintf(stream, "%s{\"package\":%u,\"die\":%u,\"khz\":%" PRIu64 "}", count ? "," : "", package, die, khz);
+        ++count;
+    }
+    closedir(directory);
+}
+
+static int finish_clocks(int output, int uncore, uint64_t khz)
+{
+    struct record record;
+    int64_t sampled_ms = boot_millis();
+    if (sampled_ms < 0 || !record_start(&record, output, ".clocks.json.pending", "clocks.json"))
+        return 1;
+    fprintf(record.stream, "{\"version\":1,\"sampled_ms\":%" PRId64 ",\"tsc_khz\":", sampled_ms);
+    if (khz)
+        fprintf(record.stream, "%" PRIu64, khz);
+    else
+        fputs("null", record.stream);
+    fputs(",\"uncore\":[", record.stream);
+    write_uncore(record.stream, uncore);
+    fputs("]}\n", record.stream);
+    return record_finish(&record);
+}
+
+static int finish(int output, int uncore, const struct zone *zones, size_t count, const struct tick *start)
+{
+    struct tick end;
+    /* Before the counters, because a slow read there must not stretch this interval. */
+    uint64_t khz = read_tick(&end) ? tsc_khz(start, &end) : 0;
+    int power = finish_zones(output, zones, count, boot_millis());
+    return finish_clocks(output, uncore, khz) | power;
+}
+
+static int sample_interval(int output, int uncore, const struct zone *zones, size_t count, const struct tick *start)
+{
+    /* Even an empty powercap tree can supply a useful TSC interval. */
+    const struct timespec interval = {.tv_sec = SAMPLE_MS / 1000};
+    if (clock_nanosleep(CLOCK_BOOTTIME, 0, &interval, NULL) != 0)
+        return 1;
+    return finish(output, uncore, zones, count, start);
 }
 
 int main(int argc, char **argv)
@@ -226,35 +344,33 @@ int main(int argc, char **argv)
     int tree = open(POWERCAP_TREE, DIRECTORY_FLAGS);
     if (tree < 0 && errno == ENOENT)
         return 0;
-    struct statfs fs;
-    struct statvfs flags;
-    if (tree < 0 || fstatfs(tree, &fs) != 0 || fs.f_type != SYSFS_MAGIC ||
-        fstatvfs(tree, &flags) != 0 || !(flags.f_flag & ST_RDONLY)) {
+    if (tree < 0 || !readonly_sysfs(tree)) {
         if (tree >= 0)
             close(tree);
         fputs("RAPL sampler requires its read-only sysfs mount\n", stderr);
         return 1;
     }
-    int output = open(OUTPUT_DIR, DIRECTORY_FLAGS);
-    struct stat info;
-    if (output < 0 || geteuid() == 0 || fstat(output, &info) != 0 ||
-        info.st_uid != geteuid() || (info.st_mode & 0022)) {
-        if (output >= 0)
-            close(output);
+    int output = open_output();
+    if (output < 0) {
         close(tree);
         fputs("RAPL sampler requires its private-writable runtime directory and service user\n", stderr);
         return 1;
     }
+    /* Without the kernel's uncore driver, the unit leaves an empty directory here. */
+    int uncore = open(UNCORE_TREE, DIRECTORY_FLAGS);
+    if (uncore >= 0 && !readonly_sysfs(uncore)) {
+        close(uncore);
+        uncore = -1;
+    }
     struct zone zones[MAX_ZONES];
     size_t count = start_zones(tree, zones);
     close(tree);
-    int wait = 0;
-    if (count) {
-        const struct timespec interval = {.tv_sec = SAMPLE_MS / 1000};
-        wait = clock_nanosleep(CLOCK_BOOTTIME, 0, &interval, NULL);
-    }
-    int result = wait == 0 ? finish_zones(output, zones, count, boot_millis()) : 1;
+    struct tick start;
+    read_tick(&start);
+    int result = sample_interval(output, uncore, zones, count, &start);
     close_zones(zones, count);
+    if (uncore >= 0)
+        close(uncore);
     close(output);
     if (result)
         fputs("RAPL sampler could not publish a complete interval\n", stderr);

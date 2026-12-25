@@ -70,6 +70,161 @@ def spd_ddr5():
     return data
 
 
+# Timings as they stand in the registers of one channel: register, shift, bits, value.
+CHANNEL = {
+    "CL": (0x200, 9, 5, 16), "tRCD": (0x200, 0, 5, 18), "tRP": (0x200, 27, 5, 17), "tRAS": (0x200, 19, 6, 38),
+    "tCWL": (0x200, 14, 5, 14), "tRFC": (0x214, 15, 10, 437), "tREFI": (0x214, 0, 15, 9742),
+    "CR": (0x204, 30, 2, 0), "tWR": (0x204, 24, 5, 20), "tRTP": (0x204, 4, 4, 10), "tWTR": (0x204, 12, 4, 4),
+    "tWTR_L": (0x2a0, 8, 8, 11), "tRRD": (0x204, 0, 3, 4), "tRRD_L": (0x2a0, 0, 8, 7), "tFAW": (0x204, 16, 6, 16),
+    "tCCD_L": (0x2a0, 16, 8, 3), "tCCD_WR_L": (0x2a0, 24, 8, 4), "tRDRDDR": (0x208, 0, 3, 1),
+    "tRDRDDD": (0x208, 3, 3, 2), "tWRWRDR": (0x208, 6, 3, 3), "tWRWRDD": (0x208, 9, 3, 4),
+    "tWRRDDR": (0x208, 18, 3, 5), "tRDWRSR": (0x298, 10, 5, 12), "tRDWRDR": (0x298, 0, 5, 13),
+    "tRDWRDD": (0x298, 5, 5, 14), "tCKE": (0x204, 8, 4, 7), "tXP": (0x20c, 5, 3, 6), "tXPDLL": (0x20c, 0, 5, 15),
+    "tPRPDEN": (0x204, 22, 2, 2), "tMOD": (0x218, 27, 5, 24), "tMRD": (0x23c, 0, 4, 8), "tZQoper": (0x218, 16, 10, 512),
+    "tZQCS": (0x220, 8, 8, 128), "tXSDLL": (0x218, 0, 12, 768),
+}
+REGISTERS = (0x200, 0x204, 0x208, 0x20c, 0x214, 0x218, 0x220, 0x22c, 0x23c, 0x298, 0x2a0)
+MODE_16_20_10 = 0b101 << 9 | 0b011 << 4 | 1 << 2  # Mode register 0 for CL 16, tWR 20 and tRTP 10.
+# What the same registers mean. Command rate 1 is stored as 0, and two fields count from 4.
+TIMINGS = {name: field[3] for name, field in CHANNEL.items()} | {"CR": 1, "tCCD_L": 7, "tCCD_WR_L": 8}
+
+
+def channel(device, *, bus=255, mode=MODE_16_20_10, **changed):
+    words = dict.fromkeys(REGISTERS, 0)
+    for name, (register, shift, _, value) in CHANNEL.items():
+        words[register] |= changed.get(name, value) << shift
+    words[0x22c] = mode
+    return {"bus": bus, "device": device, "registers": [words[r] for r in REGISTERS]}
+
+
+def slots(device, *widths, bus=255):
+    """The module registers of one channel. Bit 14 marks a used slot, and bits 8 and 9 tell the chip width."""
+    code = {None: 0, 4: 0x4000, 8: 0x4100, 16: 0x4200, "reserved": 0x4300}
+    return {"bus": bus, "device": device, "registers": ([code[w] for w in widths] + [0, 0, 0])[:3]}
+
+
+class ActiveTimingsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.sysfs = Path(scratch.name) / "sys"
+        self.cache = Path(scratch.name) / "run/memory.json"
+        self.cache.parent.mkdir()
+        self.modules = [{"type": "DDR4", "configuredMts": 2497}, {"type": "DDR4", "configuredMts": 2495}]
+
+    def device(self, name="0000:ff:14.0", device="0x6fb0", vendor="0x8086"):
+        path = self.sysfs / "bus/pci/devices" / name
+        path.mkdir(parents=True)
+        (path / "vendor").write_text(vendor + "\n")
+        (path / "device").write_text(device + "\n")
+
+    def read(self, *channels, stamp=70_000, modules=(), scrambling=(7, 7, 7, 7), **extra):
+        from collector import controller_memory
+
+        self.cache.write_text(json.dumps({"version": 1, "sampled_ms": stamp, "channels": channels,
+                                          "modules": modules, "scrambling": scrambling, **extra}))
+        return controller_memory(self.sysfs, self.cache, 100_000, self.modules)
+
+    def test_matching_channels_share_one_set_of_decoded_timings(self):
+        self.device()
+        result = self.read(*map(channel, ("6fb0", "6fb1", "6fd0", "6fd1")),
+                           modules=[slots(device, 8, 8) for device in ("6faa", "6fab", "6f6a", "6f6b")])
+        self.assertEqual({k: result[k] for k in ("status", "undecoded", "grade", "scrambling")},
+                         {"status": "", "undecoded": 0, "grade": 2400, "scrambling": True})
+        active, = result["sets"]
+        self.assertEqual(active["channels"], ["A", "B", "C", "D"])
+        self.assertEqual(active["timings"], TIMINGS)
+        self.assertEqual(active["chips"], {"tWR": 20, "tRTP": 10})
+        # At 2497 MT/s, 3.3 ns are 4.1 clocks and 21 ns are 26.2 clocks.
+        self.assertEqual(active["below"], {"tRRD": 5, "tFAW": 27})
+
+    def test_different_channels_and_sockets_stay_apart(self):
+        self.device()
+        result = self.read(channel("6fb0"), channel("6fb4", tRDWRDD=15), scrambling=(7, 0))
+        self.assertEqual([s["channels"] for s in result["sets"]], [["A"], ["C"]])
+        self.assertEqual([s["timings"]["tRDWRDD"] for s in result["sets"]], [14, 15])
+        self.assertIsNone(result["scrambling"])
+        result = self.read(channel("6fb0", bus=127), channel("6fb0"), channel("6fd1"), scrambling=(0,))
+        self.assertEqual([s["channels"] for s in result["sets"]], [["7f A", "ff A", "ff D"]])
+        self.assertIs(result["scrambling"], False)
+        # Four channels on each controller: no letter may stand for two of them.
+        result = self.read(*map(channel, ("6fb0", "6fb1", "6fb4", "6fb5", "6fd0", "6fd5")))
+        self.assertEqual([s["channels"] for s in result["sets"]], [["A", "B", "C", "D", "E", "H"]])
+
+    def test_chip_width_of_each_channel_decides_its_activation_minimums(self):
+        self.device()
+        self.modules = [{"type": "DDR4", "configuredMts": 2400}]
+        x16 = {"tRRD": 7, "tRRD_L": 8, "tFAW": 36}
+        for widths, expected in [
+            ((4, 4), {}),  # Usual in servers, where a tFAW of 16 clocks is allowed.
+            ((8, None), {"tFAW": 26}), ((None, 16), x16), ((8, 16, None), x16),
+            # No false alarm if the width is not known.
+            ((), {}), ((None, None, None), {}), ((8, "reserved"), {}),
+        ]:
+            with self.subTest(widths=widths):
+                result = self.read(channel("6fd1"), modules=[slots("6f6b", *widths)] if widths else [])
+                self.assertEqual(result["sets"][0]["below"], expected)
+        # Equal timings, but each channel is judged by its own modules.
+        result = self.read(channel("6fb0"), channel("6fb1"), channel("6fd0"),
+                           modules=[slots("6faa", 4), slots("6fab", 8), slots("6f6a", 4)])
+        self.assertEqual([(s["channels"], s["below"]) for s in result["sets"]],
+                         [(["A", "C"], {}), (["B"], {"tFAW": 26})])
+
+    def test_registers_that_contradict_each_other_are_not_timings(self):
+        self.device()
+        broken = [channel("6fb0", CL=15), channel("6fb1", tREFI=999), channel("6fd0", tRFC=99),
+                  {**channel("6fd1"), "registers": [0xffffffff] * 11}]
+        result = self.read(*broken, channel("6fb4", CL=17, mode=0b101 << 9 | 0b110 << 4 | 1 << 2))
+        self.assertEqual((result["status"], result["undecoded"]), ("", 4))
+        self.assertEqual([s["timings"]["CL"] for s in result["sets"]], [17])
+        result = self.read(*broken)
+        self.assertEqual((result["status"], result["sets"], result["undecoded"]), ("undecoded", [], 4))
+
+    def test_missing_records_say_why(self):
+        from collector import controller_memory
+
+        self.device("0000:ff:14.0", "0x2fb0")
+        self.device("0000:00:14.0", "0x6fb0", vendor="0x1022")
+        nothing = {"undecoded": 0, "sets": [], "grade": None, "scrambling": None}
+        self.assertEqual(self.read(channel("6fb0")), {"status": "unsupported", **nothing})
+        self.device("0000:7f:14.0")
+        self.cache.unlink()
+        for path in (self.cache, None):
+            self.assertEqual(controller_memory(self.sysfs, path, 100_000, self.modules),
+                             {"status": "sampler_unavailable", **nothing})
+        good = channel("6fb0")
+        for channels, options in [
+            ([good], {"stamp": -50_001}), ([good], {"stamp": 100_001}), ([good, good], {}), ([good], {"extra": 1}),
+            ([good], {"scrambling": [8]}), ([good], {"scrambling": 7}), ([{**good, "device": "6fb2"}], {}),
+            ([{**good, "bus": 256}], {}), ([{**good, "registers": good["registers"][1:]}], {}),
+            ([{**good, "registers": [*good["registers"][1:], 1 << 32]}], {}),
+            ([{**good, "registers": [*good["registers"][1:], True]}], {}), ([{**good, "seed": 1}], {}),
+            ([good], {"modules": {}}), ([good], {"modules": [slots("6faa", 8)] * 2}),
+            ([good], {"modules": [slots("6fb0", 8)]}), ([good], {"modules": [{**slots("6faa"), "registers": [0]}]}),
+        ]:
+            with self.subTest(channels=channels, options=options):
+                self.assertEqual(self.read(*channels, **options)["status"], "sampler_unavailable")
+
+    def test_ddr4_minimums_follow_the_configured_speed_grade(self):
+        from collector import below_minimum
+
+        fast = TIMINGS | {"tRRD": 4, "tRRD_L": 4, "tCCD_L": 4, "tCCD_WR_L": 4, "tWR": 10, "tFAW": 20}
+        for rate, grade, expected in [
+            (1600, 1600, {"tRRD_L": 5, "tCCD_L": 5, "tCCD_WR_L": 5, "tWR": 12}),
+            (2133, 2133, {"tRRD_L": 6, "tCCD_L": 6, "tCCD_WR_L": 6, "tWR": 16, "tFAW": 23}),
+            (2399, 2400, {"tRRD_L": 6, "tCCD_L": 6, "tCCD_WR_L": 6, "tWR": 18, "tFAW": 26}),
+            # An overclocked 2400 grade keeps the 2400 times: 3.3 ns are 4.1 clocks here.
+            (2497, 2400, {"tRRD": 5, "tRRD_L": 7, "tCCD_L": 7, "tCCD_WR_L": 7, "tWR": 20, "tFAW": 27}),
+            (3200, 3200, {"tRRD_L": 8, "tCCD_L": 8, "tCCD_WR_L": 8, "tWR": 24, "tFAW": 34, "tWTR_L": 12, "tRTP": 12, "tCKE": 8}),
+        ]:
+            with self.subTest(rate=rate):
+                self.assertEqual(below_minimum(fast, rate, 8), (grade, expected))
+        self.modules[1]["type"] = "DDR3"
+        self.device()
+        result = self.read(channel("6fb0"))
+        self.assertEqual((result["grade"], result["sets"][0]["below"]), (None, {}))
+
+
 class MemoryInventoryTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -138,6 +293,8 @@ class MemoryInventoryTest(unittest.TestCase):
         for text, status in ((properties(), 1), (properties() + "X" * 70_000, 0)):
             with self.subTest(status=status, bytes=len(text)):
                 result = self.memory(self.fake_udevadm(text, status))
+                controller = result.pop("controller")
+                self.assertEqual((controller["status"], controller["sets"]), ("unsupported", []))
                 self.assertEqual(result, {"firmware": False, "modules": [], "spd": [], "spdUnreadable": 0})
 
     def test_bound_ddr4_spd_reports_jedec_and_xmp_profiles(self):

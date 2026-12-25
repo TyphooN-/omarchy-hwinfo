@@ -17,7 +17,9 @@ class RaplSamplerTest(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.work = Path(scratch.name)
         self.tree = self.work / "powercap"
+        self.uncore = self.work / "uncore"
         self.out = self.work / "output"
+        self.clocks = None
         self.tree.mkdir()
         self.out.mkdir()
 
@@ -37,9 +39,15 @@ class RaplSamplerTest(unittest.TestCase):
             (path / key).write_text(f"{value}\n", encoding="ascii")
         return path
 
+    def ring(self, name, khz):
+        path = self.uncore / name
+        path.mkdir(parents=True)
+        (path / "current_freq_khz").write_text(f"{khz}\n", encoding="ascii")
+        return path
+
     def sample(self, binary, expected, update=lambda: None, *, args=()):
-        with subprocess.Popen([binary, self.tree, self.out, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as child:
+        with subprocess.Popen([binary, self.tree, self.out, self.uncore, *args], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
             try:
                 assert child.stdout is not None
                 with selectors.DefaultSelector() as ready:
@@ -53,7 +61,8 @@ class RaplSamplerTest(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=5)
-        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["power.json"])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["clocks.json", "power.json"])
+        self.clocks = json.loads((self.out / "clocks.json").read_text())
         return json.loads((self.out / "power.json").read_text())
 
     def test_package_only_native_snapshot_keeps_zone_identity_and_drops_raw_energy(self):
@@ -107,14 +116,61 @@ class RaplSamplerTest(unittest.TestCase):
             {"zone": "intel-rapl:0", "name": "package-0", "watts": 29},
             {"zone": "intel-rapl-mmio:1", "name": "package-1", "watts": 30},
         ])
+        # Slow counters come after the clock interval has ended.
+        self.assertEqual(self.clocks["tsc_khz"], 2_290_118)
 
     def test_empty_then_late_driver_and_invalid_intervals(self):
         binary = self.compile("tests/rapl_fixture.c")
         self.assertEqual(self.sample(binary, 0)["zones"], [])
+        # Base-clock sampling does not need any readable package-power domains.
+        self.assertEqual(self.clocks["tsc_khz"], 2_290_118)
+        self.assertEqual(self.clocks["uncore"], [])
         self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
         self.assertEqual(self.sample(binary, 1)["zones"], [{"zone": "intel-rapl:0", "name": "package-0", "watts": 0}])
         result = subprocess.run([binary, "delta"], text=True, capture_output=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_clock_snapshot_has_tsc_rate_and_present_uncore_ratios(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        self.ring("package_00_die_00", 2_700_000)
+        moved = self.ring("package_01_die_00", 1_200_000)
+        self.ring("package_02_die_00", 0)
+        self.ring("package_03_die_00", 2_750_000)  # The register only holds whole ratios.
+        self.ring("package_05_die_00", 12_800_000)  # Above the seven-bit ratio.
+        self.ring("uncore00", 2_000_000)  # Fabric clusters use other files to name their package.
+        (self.uncore / "package_04_die_00").symlink_to(moved, target_is_directory=True)
+
+        def update():
+            (moved / "current_freq_khz").write_text("2900000\n", encoding="ascii")
+
+        power = self.sample(binary, 1, update)
+        self.assertEqual(set(power), {"version", "sampled_ms", "zones"})
+        self.assertEqual(set(self.clocks), {"version", "sampled_ms", "tsc_khz", "uncore"})
+        self.assertEqual(self.clocks["version"], 1)
+        self.assertEqual(self.clocks["sampled_ms"], 3000)
+        self.assertEqual(self.clocks["tsc_khz"], 2_290_118)
+        self.assertCountEqual(self.clocks["uncore"], [
+            {"package": 0, "die": 0, "khz": 2_700_000},
+            {"package": 1, "die": 0, "khz": 2_900_000},
+        ])
+        self.assertEqual((self.out / "clocks.json").stat().st_mode & 0o777, 0o644)
+
+    def test_clock_snapshot_allows_small_raw_clock_drift(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        self.sample(binary, 1, args=("slew",))
+        self.assertEqual(self.clocks["tsc_khz"], 2_290_118)
+
+    def test_clock_snapshot_drops_tsc_rate_across_suspend_or_counter_reset(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        self.zone("intel-rapl", "intel-rapl:0", "package-0", 10_000_000)
+        self.ring("package_00_die_00", 2_700_000)
+        for mode in ("suspend", "tsc-reset"):
+            with self.subTest(mode=mode):
+                self.assertEqual(len(self.sample(binary, 1, args=(mode,))["zones"]), 1)
+                self.assertIsNone(self.clocks["tsc_khz"])
+                self.assertEqual(self.clocks["uncore"], [{"package": 0, "die": 0, "khz": 2_700_000}])
 
     def test_installed_entry_point_accepts_no_client_options(self):
         binary = self.compile("packaging/rapl-sampler.c")
