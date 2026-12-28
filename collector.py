@@ -23,7 +23,11 @@ MAX_GROUPS = 80
 MAX_SENSORS = 512
 MAX_MODULES = 64
 UDEVADM = Path("/usr/bin/udevadm")
-MAX_UDEV_BYTES = 65536
+MAX_QUERY_BYTES = 65536
+NVIDIA_SMI = Path("/usr/bin/nvidia-smi")
+NVIDIA_FIELDS = ("pci.bus_id", "name", "power.draw", "power.limit", "temperature.gpu", "utilization.gpu",
+                 "utilization.memory", "clocks.current.graphics", "clocks.current.memory", "fan.speed",
+                 "memory.used", "memory.total")
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", re.ASCII)
 I2C_DEVICE = re.compile(r"[0-9]{1,6}-[0-9a-f]{4}")
 HWMON = re.compile(r"(in|curr|power|temp|fan|freq|humidity)(\d{1,3})_(input|average|cap)")
@@ -42,10 +46,24 @@ KINDS = {
     "humidity": ("percent", 1_000),
 }
 ORDER = {key: i for i, key in enumerate(("power", "voltage", "current", "vid", "limit",
-                                          "temperature", "cpu_clock", "fan", "clock", "percent"))}
+                                          "temperature", "cpu_clock", "fan", "clock", "percent", "availability"))}
 GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other"))}
-CPU_DRIVERS = {"coretemp", "k10temp", "zenpower", "amd_energy", "fam15h_power", "sbrmi", "cpu_thermal", "x86_pkg_temp"}
-GPU_DRIVERS = {"amdgpu", "radeon", "nouveau", "i915", "xe", "nvidia"}
+CPU_DRIVERS = {"coretemp", "k8temp", "k10temp", "zenpower", "zenpower3", "amd_energy", "fam15h_power",
+               "sbrmi", "sbtsi", "sbtsi_temp", "amd_hsmp", "via_cputemp", "intel_peci", "peci_cputemp",
+               "peci_cpu", "power_meter_cpu"}
+BOARD_PREFIXES = ("nct", "it86", "it87", "it88", "it89", "w83", "wpc", "f718", "f753", "sch56", "sch31",
+                  "smsc", "dme17", "asus", "gigabyte", "asrock", "msi", "biostar", "evga", "supermicro",
+                  "dell_smm", "dell_ddv", "dell_wmi", "thinkpad", "thinkstation", "lenovo", "ideapad",
+                  "hp_wmi", "hp_smm", "hp_omen", "omen", "apple_smc", "applesmc", "macsmc", "framework",
+                  "cros_ec", "acer_wmi", "fujitsu", "fsc", "scylla", "intel_pch", "pch_", "ipmisensor",
+                  "ipmi_", "via686", "sis5595", "abit")
+CPU_THERMAL = re.compile(r"(?:x86_pkg_temp|cpu[0-9]*_(?:(?:big|little)_)?therm(?:al)?[0-9]*|cpu_temp[0-9]*|cpuss_[0-9]+_therm|soc_therm(?:al)?[0-9]*|bigcore_thermal|littlecore_thermal)")
+BOARD_THERMAL = re.compile(r"(?:acpitz|pch_[a-z0-9_]+|board_thermal|motherboard|motherboard_thermal|system_thermal)")
+CPU_LABEL = re.compile(r"(?:cpu[0-9]*(?:[ _-]+(?:core|vcore|soc|package|vccsa|vccio|sa|vddcr|die|temp|temperature|power|voltage|current))?|vcore|vddcr[ _-]cpu)(?:[ _-]+(?:voltage|current|power|temp|temperature))?", re.ASCII | re.IGNORECASE)
+GPU_DRIVERS = {"amdgpu", "radeon", "nouveau", "i915", "xe", "nvidia", "nvidia_gpu", "panfrost", "panthor",
+               "mali", "lima", "msm_gpu", "adreno", "v3d", "vc4", "asahi", "gpu_thermal"}
+GPU_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel", "0x1a03": "ASPEED",
+               "0x102b": "Matrox", "0x15ad": "VMware", "0x1af4": "Virtio", "0x1234": "QEMU"}
 DIMM_TEMP_DRIVERS = {"jc42", "spd5118"}
 DRAM_LABEL = re.compile(r"(?:dram|dimm(?:s|[0-9]{1,3})?|ddr[2-5]?)(?=$|[\s_:/-])", re.ASCII | re.IGNORECASE)
 # These NCT6779/679x channels are fixed chip pins with driver-side scaling.
@@ -240,11 +258,19 @@ XMP_RATES = sorted({*DDR4_RATES, *range(1600, 7201, 100)})
 
 
 def udev_memory_properties(executable):
+    return bounded_query(executable, "info", "--query=property", "--path=/sys/class/dmi/id")
+
+
+def nvidia_query():
+    return bounded_query(NVIDIA_SMI, "--query-gpu=" + ",".join(NVIDIA_FIELDS), "--format=csv,noheader,nounits")
+
+
+def bounded_query(executable, *args):
     if executable is None:
         return ""
     deadline = time.monotonic() + 2
     try:
-        with subprocess.Popen([executable, "info", "--query=property", "--path=/sys/class/dmi/id"],
+        with subprocess.Popen([executable, *args], cwd="/",
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env={"PATH": "/usr/bin", "LC_ALL": "C"}) as child:
             try:
@@ -253,11 +279,11 @@ def udev_memory_properties(executable):
                 with selectors.DefaultSelector() as reader:
                     reader.register(pipe, selectors.EVENT_READ)
                     data = bytearray()
-                    while len(data) <= MAX_UDEV_BYTES:
+                    while len(data) <= MAX_QUERY_BYTES:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or not reader.select(remaining):
                             return ""
-                        chunk = os.read(pipe.fileno(), MAX_UDEV_BYTES + 1 - len(data))
+                        chunk = os.read(pipe.fileno(), MAX_QUERY_BYTES + 1 - len(data))
                         if not chunk:
                             if child.wait(timeout=max(0, deadline - time.monotonic())) == 0:
                                 return data.decode("utf-8", errors="replace")
@@ -692,6 +718,227 @@ def pmbus_estimates(rows, chip):
                          "estimated", f"{chip}/{name} × {amps}")
 
 
+def board_name(dmi, identity):
+    # Cosmetic fallback only; the exact raw DMI tuple still gates calibration.
+    def usable(label):
+        return "" if label.casefold() in {"default string", "system product name", "base board product name",
+                                           "system manufacturer", "base board manufacturer"} else memory_label(label)
+    vendor = usable(identity[0]) or usable(read_text(dmi / "sys_vendor"))
+    product = usable(identity[1]) or usable(read_text(dmi / "product_name"))
+    return clean(f"{vendor} {product}")
+
+
+def reported_clocks(path):
+    """On VMs without CPUFreq, Linux can report MHz for logical CPUs, not physical cores."""
+    if path is None:
+        return
+    seen = set()
+    cpu = None
+    for line in read_text(path, 4 << 20).splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "processor" or not line.strip():
+            cpu = value if re.fullmatch(r"[0-9]{1,6}", value) else None
+        elif (key == "cpu MHz" and cpu is not None and cpu not in seen
+              and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,9})?", value) and 0 < float(value) <= 100000):
+            seen.add(cpu)
+            yield sample(f"cpuinfo:{cpu}", f"CPU {cpu} reported frequency", "cpu_clock",
+                         float(value), "reading", "/proc/cpuinfo · cpu MHz")
+
+
+def display_class(code):
+    return bool(re.fullmatch(r"0x03[0-9a-f]{4}", code.lower()))
+
+
+def sleeping_gpu(device):
+    return read_text(device / "power/runtime_status") in ("suspended", "suspending")
+
+
+def nvidia_cards(data):
+    """NVML enumeration order is not stable. Join only unambiguous PCI addresses."""
+    cards = {}
+    for line in data.splitlines():
+        fields = [s.strip() for s in line.split(",")]
+        slot = fields[0].lower()
+        if len(slot) == 16 and slot.startswith("0000"):
+            slot = slot[4:]
+        if len(fields) != len(NVIDIA_FIELDS) or not PCI.fullmatch(slot) or int(slot[8:10], 16) > 31:
+            continue
+        cards[slot] = None if slot in cards else dict(zip(NVIDIA_FIELDS, fields))
+    return {slot: card for slot, card in cards.items() if card}
+
+
+def vram_row(used, total, source):
+    if used is not None and total is not None and 0 <= used <= total and total > 0:
+        return sample("gpu/vram", "VRAM used", "percent", 100.0 * used / total, "reading", source)
+    return None
+
+
+def nvidia_rows(card, known):
+    def value(field, lo, hi):
+        raw = card[field]
+        if re.fullmatch(r"-?[0-9]{1,12}(?:\.[0-9]{1,9})?", raw):
+            number = float(raw)
+            if lo <= number <= hi:
+                return number
+        return None
+
+    for field, label, kind, low, high, aliases in (
+        ("power.draw", "GPU power", "power", 0, 10000, ("power1_input", "power1_average", "energy1_input")),
+        ("power.limit", "GPU power limit", "limit", 0, 10000, ("power1_cap",)),
+        ("temperature.gpu", "GPU temperature", "temperature", -100, 200, ("temp1_input",)),
+        ("utilization.gpu", "GPU utilization", "percent", 0, 100, ()),
+        ("utilization.memory", "Memory controller load", "percent", 0, 100, ()),
+        ("clocks.current.graphics", "Graphics clock", "clock", 1, 100000, ("freq1_input",)),
+        ("clocks.current.memory", "Memory clock", "clock", 1, 100000, ("freq2_input",)),
+        ("fan.speed", "GPU fan speed", "percent", 0, 100, ()),
+    ):
+        if known.isdisjoint(aliases):
+            reading = value(field, low, high)
+            # Retain a missing draw: the sum of only the responding cards is not the total.
+            if reading is not None or field == "power.draw":
+                yield sample("nvidia/" + field, label, kind, reading, "limit" if kind == "limit" else "reading",
+                             "nvidia-smi/" + field)
+    usage = vram_row(value("memory.used", 0, 1e9), value("memory.total", 1, 1e9),
+                     "nvidia-smi/memory.used / memory.total")
+    if usage:
+        yield usage
+
+
+def amd_rows(device):
+    for key, title in (("gpu_busy_percent", "GPU utilization"), ("mem_busy_percent", "Memory controller load")):
+        percent, _ = read_int(device / key)
+        if percent is not None and 0 <= percent <= 100:
+            yield sample(key, title, "percent", percent, "reading", "amdgpu/" + key)
+    usage = vram_row(read_int(device / "mem_info_vram_used")[0], read_int(device / "mem_info_vram_total")[0],
+                     "amdgpu/mem_info_vram_used / mem_info_vram_total")
+    if usage:
+        yield usage
+
+
+def intel_rows(device, card):
+    # Actual MHz only. cur_freq and rps_cur_freq_mhz are requests, not measurements.
+    clocks = []
+    for tile in entries(device):
+        if re.fullmatch(r"tile[0-9]+", tile.name):
+            for gt in entries(tile):
+                if re.fullmatch(r"gt[0-9]+", gt.name):
+                    clocks.append((f"{tile.name}/{gt.name}", gt / "freq0/act_freq", device))
+    if card:
+        for gt in entries(card / "gt"):
+            if re.fullmatch(r"gt[0-9]+", gt.name):
+                clocks.append((gt.name, gt / "rps_act_freq_mhz", card))
+    found = False
+    for key, path, base in clocks:
+        mhz, _ = read_int(path)
+        if mhz is not None and 0 < mhz <= 100000:
+            label = "Graphics clock" + (f" ({key})" if len(clocks) > 1 else "")
+            yield sample("drm/" + key, label, "clock", mhz, "reading", "drm/" + str(path.relative_to(base)))
+            found = True
+    if not found and card:
+        mhz, _ = read_int(card / "gt_act_freq_mhz")
+        if mhz is not None and 0 < mhz <= 100000:
+            yield sample("drm/gt", "Graphics clock", "clock", mhz, "reading", "drm/gt_act_freq_mhz")
+
+
+def platform_graphics(root, hardware):
+    # Non-PCI ARM SoCs often expose devfreq rather than a DRM or hwmon clock.
+    seen = set()
+    for path in entries(root / "class/devfreq"):
+        if not resolved_under(path, root):
+            continue
+        dev = resolved_under(path / "device", root)
+        if not dev or dev in seen or pci_slot(dev):
+            continue
+        driver = resolved_under(dev / "driver", root)
+        chip = driver.name if driver else dev.name
+        if not any(re.search(r"(?:^|[._-])(?:gpu|mali|panfrost|panthor|adreno|v3d|lima|asahi|kgsl(?:_3d0)?)(?:[0-9]*$)", s.lower()) for s in (chip, dev.name, path.name)):
+            continue
+        seen.add(dev)
+        key = "gpu:platform:" + str(dev.relative_to(root))
+        group = next((g for g in hardware if g["id"] == key or (g["kind"] == "gpu" and
+                      g["id"].startswith("hwmon:") and g["id"].endswith(":" + str(dev.relative_to(root))))), None)
+        if group is None:
+            group = make_group(key, "gpu", "GPU · " + chip, path.name)
+            hardware.append(group)
+        if any(r["kind"] == "clock" and r["value"] is not None for r in group["sensors"]):
+            continue
+        hz, status = (None, "sleeping") if sleeping_gpu(dev) else read_int(path / "cur_freq")
+        mhz = hz / 1e6 if hz is not None and 0 < hz <= 100_000_000_000 else None
+        group["sensors"].append(sample("devfreq/cur_freq", "Reported GPU clock", "clock", mhz,
+                                       "reading", f"devfreq/{path.name}/cur_freq", status))
+
+
+def graphics(root, hardware, query):
+    """PCI covers headless cards too. DRM supplies optional driver files, not identity."""
+    platform_graphics(root, hardware)
+    cards, devices, blocked = {}, {}, set()
+    for card in entries(root / "class/drm"):
+        if re.fullmatch(r"card[0-9]+", card.name) and resolved_under(card, root):
+            device = resolved_under(card / "device", root)
+            if device and PCI.fullmatch(device.name):
+                devices[device.name] = device
+                cards[device.name] = card
+    for path in entries(root / "bus/pci/devices"):
+        if not PCI.fullmatch(path.name):
+            continue
+        device = resolved_under(path, root)
+        if not device:
+            continue
+        code = read_text(device / "class")
+        if display_class(code):
+            devices[path.name] = device
+        elif path.name not in cards and code:
+            blocked.add(path.name)
+    vendors = {slot: read_text(dev / "vendor").lower() for slot, dev in devices.items()}
+    sleeping = {slot for slot, dev in devices.items() if sleeping_gpu(dev)}
+    # One global query can wake a runtime-suspended notebook dGPU. Skip it in that case.
+    smi = {}
+    possible = (root != Path("/sys") or "0x10de" in vendors.values() or Path("/dev/nvidiactl").exists()
+                or Path("/proc/driver/nvidia/gpus").exists())
+    if query and possible and not any(vendors[s] == "0x10de" for s in sleeping):
+        smi = nvidia_cards(query() or "")
+    for slot in sorted((devices.keys() | smi.keys()) - blocked):
+        device = devices.get(slot)
+        vendor = vendors.get(slot) or ("0x10de" if slot in smi else "")
+        card = smi.get(slot) if vendor == "0x10de" else None
+        key = "gpu:" + slot
+        aliases = [g for g in hardware if g["id"].partition(":hwmon")[0] == key]
+        known = {r["id"] for g in aliases for r in g["sensors"] if r["value"] is not None and
+                 (r["kind"] != "power" or r["value"] >= 0)}
+        model = GPU_VENDORS.get(vendor, "PCI") + " GPU"
+        if device:
+            code = read_text(device / "device").lower()
+            if re.fullmatch(r"0x[0-9a-f]{4}", code):
+                model += " " + code
+        if aliases:
+            group = aliases[0]
+            if vendor in GPU_VENDORS and group["label"] == group["detail"].split(" · ")[0]:
+                group["label"] = model
+        else:
+            driver = resolved_under(device / "driver", root) if device else None
+            detail = driver.name if driver else ("nvidia-smi" if card else "PCI")
+            group = make_group(key, "gpu", model, f"{detail} · {slot}")
+            hardware.append(group)
+        rows = group["sensors"]
+        if slot not in sleeping:
+            if card:
+                name = clean(card["name"])
+                if name and name != "N/A":
+                    group["label"] = clean(name if "nvidia" in name.lower() else "NVIDIA " + name)
+                rows.extend(nvidia_rows(card, known))
+            elif (vendor == "0x10de" and smi and
+                  known.isdisjoint(("power1_input", "power1_average", "energy1_input"))):
+                rows.append(sample("nvidia/power.draw", "GPU power", "power", None, "reading", "nvidia-smi/power.draw"))
+            elif vendor == "0x1002":
+                rows.extend(amd_rows(device))
+            elif vendor == "0x8086" and "freq1_input" not in known:
+                rows.extend(intel_rows(device, cards.get(slot)))
+        if not rows:
+            status = "sleeping" if slot in sleeping else "unavailable"
+            rows.append(sample("gpu/telemetry", "GPU telemetry", "availability", None, "reading", "PCI " + slot, status))
+
+
 def add_power_totals(power, hardware):
     """Select one primary channel per device before merging CPU groups."""
     gpus, packages, platform = {}, {}, {}
@@ -708,7 +955,7 @@ def add_power_totals(power, hardware):
         if group["kind"] != "gpu":
             continue
         for row in group["sensors"]:
-            if row["id"] in ("power1_input", "power1_average"):
+            if row["id"] in ("power1_input", "power1_average", "energy1_input", "nvidia/power.draw"):
                 choose(gpus, group["id"].partition(":hwmon")[0], group, row)
     for group in power:
         zone = group["id"].removeprefix("powercap:")
@@ -757,35 +1004,42 @@ class Collector:
         self.boot_ms = boot_ms
         self.rapl_cache = RAPL_CACHE if self.sysfs == Path("/sys") else None
         self.energy = {}
+        self.hwmon_energy = {}
+        self.cpuinfo = None
         self.cpu = ""
         self.base_ratio = None
         self.amd_names = {}
+        self.nvidia_query = None
         if self.sysfs == Path("/sys"):
+            if NVIDIA_SMI.is_file():
+                self.nvidia_query = nvidia_query
             self.amd_names = amdgpu_names(Path("/usr/share/libdrm/amdgpu.ids"))
             fields = {}
+            self.cpuinfo = Path("/proc/cpuinfo")
             try:
-                with Path("/proc/cpuinfo").open(encoding="utf-8", errors="replace") as handle:
+                with self.cpuinfo.open(encoding="utf-8", errors="replace") as handle:
                     for line in itertools.islice(handle, 128):
                         key, _, value = line.partition(":")
                         fields.setdefault(key.strip(), clean(value))
             except OSError:
                 pass
-            self.cpu = fields.get("model name", "")
+            self.cpu = fields.get("model name") or fields.get("Processor") or fields.get("Hardware", "")
             self.base_ratio = base_ratio(fields)
         dmi = self.sysfs / "class/dmi/id"
         self.board_id = tuple(read_text(dmi / key) for key in ("board_vendor", "board_name", "board_version"))
-        self.board = clean(" ".join(filter(None, self.board_id[:2])))
+        self.board = board_name(dmi, self.board_id) or clean(read_text(self.sysfs / "firmware/devicetree/base/model"))
 
     def hwmon_group(self, chip, device):
         slot = pci_slot(device)
         tag = f"{chip} · {slot}" if slot else chip
         key = f"hwmon:{chip}:{device.relative_to(self.sysfs)}"
-        if chip in GPU_DRIVERS:
+        driver = chip.lower().replace("-", "_")
+        if driver in GPU_DRIVERS or driver.startswith(("xe_gt", "i915_gt")) or (slot and display_class(read_text(device / "class"))):
             name = self.amd_names.get((read_text(device / "device"), read_text(device / "revision"))) if chip == "amdgpu" else ""
             return make_group(f"gpu:{slot}" if slot else key, "gpu", name or chip, tag)
-        if chip in CPU_DRIVERS:
+        if driver in CPU_DRIVERS or CPU_THERMAL.fullmatch(driver):
             return make_group(key, "cpu", self.cpu or chip, tag)
-        if chip.startswith(("nct", "it87", "w83", "f718", "asus", "gigabyte", "asrock", "msi")):
+        if driver.startswith(BOARD_PREFIXES) or BOARD_THERMAL.fullmatch(driver):
             return make_group(key, "board", self.board or chip, tag)
         if chip in ("nvme", "drivetemp"):
             return make_group(key, "storage", read_text(device / "model") or chip, tag)
@@ -816,6 +1070,55 @@ class Collector:
                 break
         return chosen, label
 
+    def thermal_zones(self, hardware):
+        # A thermal zone can also be registered as hwmon. Don't show both copies.
+        measured = {r["source"].split("/", 1)[0].lower().replace("-", "_")
+                    for g in hardware for r in g["sensors"] if r["kind"] == "temperature" and r["value"] is not None}
+        cpu_temp = any(g["kind"] == "cpu" and g["id"] != "cpu:board" and any(r["kind"] == "temperature" and r["value"] is not None
+                                                   for r in g["sensors"]) for g in hardware)
+        for entry in entries(self.sysfs / "class/thermal"):
+            if not re.fullmatch(r"thermal_zone[0-9]+", entry.name):
+                continue
+            zone = resolved_under(entry, self.sysfs)
+            if not zone:
+                continue
+            label = clean(read_text(zone / "type"), 48)
+            tag = label.lower().replace("-", "_")
+            if tag in measured:
+                continue
+            if CPU_THERMAL.fullmatch(tag) and not cpu_temp:
+                kind, title = "cpu", self.cpu or "CPU"
+            elif BOARD_THERMAL.fullmatch(tag):
+                kind, title = "board", self.board or "Motherboard"
+            else:
+                continue
+            value, status = read_int(zone / "temp")
+            temp = value / 1000 if value is not None and -100000 <= value <= 250000 else None
+            group = make_group("thermal:" + entry.name, kind, title, label)
+            group["sensors"].append(sample("temp", label, "temperature", temp, "reading",
+                                           f"thermal/{entry.name}/temp", status))
+            yield group
+
+    def energy_readings(self, files, read, group, chip, next_energy):
+        # The hwmon ABI reports cumulative microjoules, not instantaneous microwatts.
+        for name, path in files.items():
+            match = re.fullmatch(r"energy([0-9]{1,3})_input", name)
+            if not match or group["kind"] not in ("cpu", "gpu", "board"):
+                continue
+            index = match[1]
+            if any(f"power{index}_{suffix}" in files for suffix in ("input", "average")):
+                continue
+            raw, status = read(path)
+            watts = None
+            if raw is not None and 0 <= raw < 2 ** 63:
+                now = self.clock()
+                watts = self.delta_watts(self.hwmon_energy.get(path), now, raw, None)
+                next_energy[path] = (now, raw, None)
+                status = "warming" if watts is None else ""
+            label = read_text(path.with_name(f"energy{index}_label")) or f"energy{index}"
+            group["sensors"].append(sample(name, label + " power", "power", watts, "counter",
+                                           f"{chip}/{name}", status))
+
     def hwmon(self, supplies):
         chips = {}
         for entry in entries(self.sysfs / "class/hwmon"):
@@ -827,16 +1130,18 @@ class Collector:
             chips[path] = read_text(path / "name")
         ms7883 = self.board_id == MS7883_BOARD and list(chips.values()).count("nct6792") == 1
         used_groups = set()
+        next_energy = {}
+        cpu = make_group("cpu:board", "cpu", self.cpu or "CPU", "Motherboard sensors")
         memory = make_group("memory:dram", "memory", "Memory / DIMMs", "System DRAM")
         for path, name in chips.items():
             chip = clean(name, 48)
             if not chip:
                 continue
             device = path.parent.parent if path.parent.name == "hwmon" else path.parent
-            device = resolved_under(path / "device", self.sysfs) or device
             # Some layouts (e.g. NVMe) place hwmonN directly under the device.
             if path.parent == self.sysfs / "class/hwmon":
                 device = path
+            device = resolved_under(path / "device", self.sysfs) or device
             if device == self.sysfs or not device.is_relative_to(self.sysfs):
                 continue
             if device in supplies:
@@ -844,14 +1149,13 @@ class Collector:
             profiled = (ms7883 and name == "nct6792" and resolved_under(device / "driver", self.sysfs)
                         == self.sysfs / "bus/platform/drivers/nct6775")
             group = self.hwmon_group(chip, device)
-            sleeping = group["kind"] == "gpu" and read_text(device / "power/runtime_status") in ("suspended", "suspending")
+            sleeping = group["kind"] == "gpu" and sleeping_gpu(device)
 
             def read(file):
                 return (None, "sleeping") if sleeping else read_int(file)
 
             if group["id"] in used_groups:
                 group["id"] += f":{path.name}"
-            used_groups.add(group["id"])
             files = {item.name: item for item in entries(path)}
             candidates = {}
             for filename, item in files.items():
@@ -865,7 +1169,8 @@ class Collector:
                     group["sensors"].append(sample(filename, filename.upper(), "vid",
                                                    None if raw is None else raw / 1_000,
                                                    "request", f"{chip}/{filename}", status))
-            pmbus, memory_rows = [], []
+            self.energy_readings(files, read, group, chip, next_energy)
+            pmbus, memory_rows, cpu_rows = [], [], []
             for (feature, stem), modes in candidates.items():
                 variants = [mode for mode in ("input", "average") if mode in modes]
                 kernel_label = read_text(path / (stem + "_label"))
@@ -876,7 +1181,9 @@ class Collector:
                 # An unlabeled input, bare VTT, or GPU memory is not a DIMM rail.
                 dram = group["kind"] == "board" and (DRAM_LABEL.match(kernel_label) or (
                     row is not None and row["method"] == "hwinfo_profile" and row["id"] in MS7883_DRAM_INPUTS))
-                rows = memory_rows if dimm_temp or dram else group["sensors"]
+                processor = (group["kind"] == "board" and feature in ("in", "curr", "power", "temp")
+                             and CPU_LABEL.fullmatch(kernel_label))
+                rows = memory_rows if dimm_temp or dram else cpu_rows if processor else group["sensors"]
                 if row is not None:
                     if dimm_temp:
                         address = device.name if I2C_DEVICE.fullmatch(device.name) else ""
@@ -897,11 +1204,17 @@ class Collector:
             if chip == "amdgpu" and not sleeping:
                 gfx = any(row["id"] == "in0_input" and row["value"] is not None for row in group["sensors"])
                 group["sensors"].extend(navi21_vid(device, gfx))
-            if memory_rows:
+            if memory_rows or cpu_rows:
                 namespace = hashlib.blake2s(group["id"].encode(), digest_size=12).hexdigest()
-                memory["sensors"].extend({**r, "id": f"{namespace}/{r['id']}"} for r in memory_rows)
+                for target, rows in ((memory, memory_rows), (cpu, cpu_rows)):
+                    target["sensors"].extend({**r, "id": f"{namespace}/{r['id']}"} for r in rows)
+            if group["sensors"] or memory_rows or cpu_rows:
+                used_groups.add(group["id"])
             if group["sensors"]:
                 yield group
+        self.hwmon_energy = next_energy
+        if cpu["sensors"]:
+            yield cpu
         if memory["sensors"]:
             yield memory
 
@@ -1174,13 +1487,16 @@ class Collector:
                     row["coreTempId"] = thermal[core]
                 readings[identifier] = row
 
+        if not policies:
+            readings.update((row["id"], row) for row in reported_clocks(self.cpuinfo))
         if not readings:
             return None
         if package is not None:
             package["sensors"].extend(readings.values())
             return None
         sockets = {socket for socket, _ in domains}
-        group = make_group("cpu:frequency", "cpu", self.cpu or "CPU frequencies", "CPUFreq")
+        detail = "/proc/cpuinfo" if any(k.startswith("cpuinfo:") for k in readings) else "CPUFreq"
+        group = make_group("cpu:frequency", "cpu", self.cpu or "CPU frequencies", detail)
         if len(sockets) == 1 and len(topology) == len(present):
             socket = next(iter(sockets))
             group.update(id=f"cpu:package:{socket}", label=self.cpu or f"CPU package {socket}")
@@ -1222,6 +1538,13 @@ class Collector:
                 seen.add(path)
                 supplies[entry.name] = path
         power, hardware = list(self.powercap()), list(self.hwmon(seen))
+        hardware.extend(list(self.thermal_zones(hardware)))
+        if self.board and not any(g["kind"] == "board" for g in hardware):
+            board = make_group("board:identity", "board", self.board, "Motherboard")
+            board["sensors"].append(sample("board/telemetry", "Board telemetry", "availability", None,
+                                            "reading", "hwmon / thermal"))
+            hardware.append(board)
+        graphics(self.sysfs, hardware, self.nvidia_query)
         add_power_totals(power, hardware)
         packages = [group for group in power if re.fullmatch(r"CPU package [0-9]+", group["label"])]
         profile_package = (packages[0] if len(packages) == 1 and packages[0]["id"].startswith("powercap:intel-rapl:")
@@ -1232,6 +1555,11 @@ class Collector:
         clocks = self.cpu_frequencies(combined_cpu)
         if clocks:
             hardware.append(clocks)
+        if self.cpu and not any(g["kind"] in ("cpu", "cpu_power") and g["sensors"] for g in power + hardware):
+            cpu = make_group("cpu:identity", "cpu", self.cpu, "CPU")
+            cpu["sensors"].append(sample("cpu/telemetry", "CPU telemetry", "availability", None,
+                                          "reading", "hwmon / thermal / CPUFreq"))
+            hardware.append(cpu)
         groups = sorted((group for group in itertools.chain(power, hardware, self.power_supplies(supplies))
                          if group["sensors"]), key=lambda group: (GROUP_ORDER[group["kind"]], group["id"]))
         count = 0

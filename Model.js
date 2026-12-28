@@ -1,8 +1,8 @@
 var units = { power: "W", voltage: "V", current: "A", vid: "V", limit: "W", temperature: "°C",
-             fan: "RPM", clock: "MHz", cpu_clock: "MHz", percent: "%" }
+             fan: "RPM", clock: "MHz", cpu_clock: "MHz", percent: "%", availability: "" }
 var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature: 1,
-                 fan: 0, clock: 0, cpu_clock: 0, percent: 0 }
-var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock"]
+                 fan: 0, clock: 0, cpu_clock: 0, percent: 0, availability: 0 }
+var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock", "availability"]
 var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
                "hwinfo_profile", "rapl_service", "scaling_clock", "sum", "package_gpu", "bus_clock", "ring_clock"]
 var statuses = ["", "denied", "warming", "offline", "sleeping", "unavailable", "sampler_unavailable"]
@@ -55,6 +55,7 @@ function snapshot(line) {
             || !boundedString(r.source, 144) || !Object.prototype.hasOwnProperty.call(units, r.kind)
             || methods.indexOf(r.method) < 0 || statuses.indexOf(r.status) < 0
             || (r.value !== null && (!Number.isFinite(r.value) || Math.abs(r.value) > 1e9))
+            || (r.kind === "availability" && (r.value !== null || ["unavailable", "sleeping"].indexOf(r.status) < 0))
             || (r.kind === "cpu_clock" && r.value !== null && r.value <= 0)
             || (r.coreTempId !== undefined && (r.kind !== "cpu_clock" || !boundedString(r.coreTempId, 256)))
             || (r.sharedPolicy !== undefined && (r.kind !== "cpu_clock" || typeof r.sharedPolicy !== "boolean"))

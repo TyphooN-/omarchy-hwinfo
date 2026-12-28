@@ -48,6 +48,44 @@ The default install builds a local Arch package and asks for administrator autho
 
 See [CPU package power](docs/cpu-package-power.md) for the sampler's permission model and verification limits.
 
+## Hardware coverage and missing readings
+
+Open **Graphics** (`6`) to see all graphics readings, not just electrical ones.
+PCI display devices, including headless 3D controllers, can appear without a
+monitor, a desktop session or a `hwmon` driver. PCI addresses distinguish
+identical cards. An `availability` row means the device was identified but has
+no readings here. It has no unit and is never treated as zero watts.
+
+- **NVIDIA:** With the NVIDIA driver, run `nvidia-smi -L` as the same user on
+  the machine being monitored. If that fails, check that the matching driver
+  utilities are installed (`nvidia-utils` on Arch) and the device is accessible
+  in that session or container. The optional `/usr/bin/nvidia-smi` query reads
+  names, watts, power limits, temperature, utilization, clocks, fan percentage
+  and VRAM use without X11. Unsupported fields may be absent. A failed query
+  leaves PCI discovery and native sensors intact. To avoid waking a sleeping
+  NVIDIA GPU, the all-card query is skipped while one is runtime-suspended.
+  Nouveau uses the kernel's sensor interfaces; it does not require NVIDIA tools.
+- **AMD and Intel graphics:** AMDGPU can report GPU and memory-controller load
+  and VRAM use in addition to `hwmon` readings. Intel i915 and Xe can report
+  actual GT clocks via DRM. GPU `devfreq` clocks on platforms such as Mali
+  and Adreno are labeled as reported clocks. Memory-controller load measures
+  activity; **VRAM used** is the percentage of capacity occupied.
+- **CPUs:** Intel `coretemp` and PECI, AMD `k10temp`, `zenpower` and energy
+  counters, and CPU or SoC thermal zones are supported where exposed. Without
+  CPUFreq policies, a reported MHz value from `/proc/cpuinfo` is for a logical
+  CPU, not a measured physical-core clock. This is common in virtual machines.
+- **Motherboards:** The sensor chip and kernel driver determine coverage, not a
+  board-brand whitelist. Examples include Nuvoton, ITE, Winbond, Fintek, ASUS,
+  Gigabyte, MSI, ASRock and server or laptop controllers (including Dell, HP,
+  Lenovo and Apple). Firmware can identify a board even without sensor drivers.
+  Explicit CPU and DRAM channels move to their device groups; unknown voltage
+  inputs stay raw. A supported brand does not imply a calibrated board layout.
+
+No driver is loaded and no hardware permissions are changed by the collector.
+The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
+[NVIDIA query interface](https://docs.nvidia.com/deploy/nvidia-smi/) expose
+only what the hardware, drivers and current user allow.
+
 ## What the numbers mean
 
 | Source | Entries shown | Interpretation |
@@ -62,9 +100,9 @@ See [CPU package power](docs/cpu-package-power.md) for the sampler's permission 
 
 System power has its own group in **Electrical** and **All sensors**. DRAM and integrated GPU power domains appear in **Memory** and **Graphics** respectively, even if Linux lists their counters under the CPU package.
 
-**Total GPU Power Draw** sums one primary `power1` reading per reporting GPU, preferring input over driver average and counting duplicate PCI channels once. **Total System Power Draw** uses a readable RAPL platform (PSys) meter when available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It excludes other loads such as drives, fans and PSU losses. Integrated GPU and package telemetry can overlap. No estimate is shown without both kinds of input; a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg track the combined readings, not the individual devices’ peaks.
+**Total GPU Power Draw** uses one primary reading per reporting GPU: `power1` input or driver average, a `hwmon` energy delta on energy-only devices, or NVIDIA `power.draw`. Duplicate PCI channels count once. **Total System Power Draw** uses a readable RAPL platform (PSys) meter when available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It excludes other loads such as drives, fans and PSU losses. Integrated GPU and package telemetry can overlap. No estimate is shown without both kinds of input; a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg track the combined readings, not the individual devices’ peaks.
 
-NVIDIA and other devices are shown only where a Linux `hwmon` driver exports sensors. This version does not open raw MSR devices or query NVIDIA’s proprietary interface, EC registers, or vendor APIs. Measurements without a usable direct reading or fallback show as unavailable rather than zero. Actual wall power, PSU rail power, and per-rail GPU watts require dedicated exposed telemetry; the plugin does not infer them from TDP, utilization, or unrelated rails.
+This version does not open raw MSR devices or EC registers. Measurements without a usable direct reading or fallback show as unavailable rather than zero. Actual wall power, PSU rail power, and per-rail GPU watts require dedicated exposed telemetry; the plugin does not infer them from TDP, utilization, or unrelated rails.
 
 ### MSI MS-7883 voltage profile
 
@@ -76,7 +114,7 @@ References: [Linux hwmon ABI](https://docs.kernel.org/hwmon/sysfs-interface.html
 
 ## Development
 
-Read a JSON snapshot with `/usr/bin/python3 -IB collector.py`, or add `--stream` to see successive samples and eligible powercap deltas. Run `/usr/bin/python3 -IB collector.py --memory` for the one-shot module inventory. The collector reads local Linux interfaces and makes no network requests.
+Read a JSON snapshot with `/usr/bin/python3 -IB collector.py`, or add `--stream` to see successive samples and eligible powercap and hwmon energy deltas. Run `/usr/bin/python3 -IB collector.py --memory` for the one-shot module inventory. The collector reads local Linux interfaces and makes no network requests.
 
 Run the Python and Node.js test suites and validate the widget with:
 

@@ -29,6 +29,20 @@ test("validate protocol, duplicate IDs and unknown channel types", () => {
   assert.deepEqual(plain(model.snapshot(JSON.stringify(data(0)))), data(0));
 });
 
+test("a detected GPU stays visible without labeling its absence as zero watts", () => {
+  const d = data(null, { kind: "availability", status: "unavailable", label: "GPU telemetry", source: "PCI" });
+  d.groups[0].kind = "gpu";
+  const snapshot = model.snapshot(JSON.stringify(d));
+  assert.ok(snapshot);
+  for (const view of ["electrical", "all", "graphics"]) {
+    const row = model.table(snapshot, empty, empty, view, false)[1];
+    assert.deepEqual([row.unit, row.status, row.hasCurrent], ["", "unavailable", false]);
+  }
+  assert.equal(model.table(snapshot, empty, empty, "temperature", false).length, 0);
+  d.groups[0].sensors[0].value = 0;
+  assert.equal(model.snapshot(JSON.stringify(d)), null);
+});
+
 test("only real samples participate in session statistics; zero counts", () => {
   let stats = empty;
   for (const [i, value] of [4, null, 0, 8].entries()) stats = model.sampleStats(data(value), stats, i);
