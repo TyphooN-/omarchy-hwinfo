@@ -476,7 +476,7 @@ Ui.KeyboardPanel {
             Accessible.name: isGroup ? title : title + (hasCurrent ? ": " + formatValue(reading, false) : ": —")
             Accessible.description: isGroup ? detail
               : [hasPairedClock ? strings.t("methods." + method) : methodCaption,
-                 status ? strings.t("status." + status) : "", profileInput, detail,
+                 status ? strings.t("status." + Model.statusKey(status, detail, method)) : "", profileInput, detail,
                  clockCaption, clockSource].filter(Boolean).join(" · ")
             Accessible.onPressAction: if (isGroup) root.fold(groupId)
 
@@ -513,9 +513,10 @@ Ui.KeyboardPanel {
                     entry.profileInput
                   ].filter(Boolean).join(" · ") : entry.hasPairedClock ? entry.clockCaption : [
                     entry.status ? strings.t("status." + (root.compact && entry.status === "sampler_unavailable"
-                      ? "sampler_unavailable_short" : entry.status))
+                      ? "sampler_unavailable_short" : Model.statusKey(entry.status, entry.detail, entry.method)))
                       : entry.method === "bus_clock" && !root.compact ? entry.detail : entry.methodCaption,
-                    root.compact ? entry.unit : entry.packageClock ? "" : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
+                    root.compact ? entry.unit : entry.packageClock || (entry.status === "sampler_unavailable" && entry.method === "rapl_service")
+                      ? "" : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
                   ].filter(Boolean).join(" · ")
                   font.pixelSize: Commons.Style.font.caption
                   color: root.muted

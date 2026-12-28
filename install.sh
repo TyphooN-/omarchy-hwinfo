@@ -4,9 +4,10 @@ set -euo pipefail
 umask 077
 
 usage() {
-  printf '%s\n' 'Usage: bash install.sh [--widget-only | --build-package DIRECTORY]' \
+  printf '%s\n' 'Usage: bash install.sh [--widget-only | --sampler-only | --build-package DIRECTORY]' \
     'By default, installs the Omarchy widget and its system sampler and memory timers.' \
-    'The full install requires administrator authorization during setup.'
+    '--sampler-only installs the package and enables just the power/clock timer without Omarchy.' \
+    'Both system install modes require administrator authorization during setup.'
 }
 
 fail() { printf 'hwinfo install: %s\n' "$*" >&2; exit 1; }
@@ -16,6 +17,7 @@ out=
 case ${1:-} in
   '') (( $# == 0 )) || { usage >&2; exit 2; } ;;
   --widget-only) (( $# == 1 )) || { usage >&2; exit 2; }; mode=widget ;;
+  --sampler-only) (( $# == 1 )) || { usage >&2; exit 2; }; mode=sampler ;;
   --build-package) (( $# == 2 )) && [[ -n $2 ]] || { usage >&2; exit 2; }; mode=build; out=$2 ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
@@ -87,6 +89,23 @@ if [[ $mode == build ]]; then
   exit 0
 fi
 
+install_readers() {
+  require sudo
+  require systemctl
+  build_package
+  printf '%s\n' 'Installing confined system readers. The sampler shares rounded package, core-domain and DRAM watts and clocks locally; raw counters stay protected.'
+  sudo -- /usr/bin/pacman -U -- "$archive"
+  [[ $(pacman -Q -- omarchy-hwinfo-rapl) == "$package_identity" ]] || fail 'installed sampler package does not match the build'
+  activate_timers || fail 'sampler package installed, but its timers are not enabled and active; widget unchanged'
+}
+
+if [[ $mode == sampler ]]; then
+  units=(omarchy-hwinfo-rapl.timer)
+  install_readers
+  printf '%s\n' 'Power and clock sampler enabled. No widget or memory timer changes requested.'
+  exit 0
+fi
+
 require omarchy
 require omarchy-shell
 require flock
@@ -131,13 +150,7 @@ if $changed; then
 fi
 
 if [[ $mode == full ]]; then
-  require sudo
-  require systemctl
-  build_package
-  printf '%s\n' 'Installing confined system readers. They share rounded package watts, clocks and memory timings locally; raw counters stay protected.'
-  sudo -- /usr/bin/pacman -U -- "$archive"
-  [[ $(pacman -Q -- omarchy-hwinfo-rapl) == "$package_identity" ]] || fail 'installed sampler package does not match the build'
-  activate_timers || fail 'sampler package installed, but its timers are not enabled and active; widget unchanged'
+  install_readers
 fi
 
 if $changed; then

@@ -61,7 +61,8 @@ class RaplSamplerTest(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=5)
-        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["clocks.json", "power.json"])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["clocks.json", "domains.json", "power.json"])
+        self.domains = json.loads((self.out / "domains.json").read_text())
         self.clocks = json.loads((self.out / "clocks.json").read_text())
         return json.loads((self.out / "power.json").read_text())
 
@@ -100,6 +101,33 @@ class RaplSamplerTest(unittest.TestCase):
         ])
         self.assertEqual(old.stat().st_mode & 0o777, 0o644)
         self.assertEqual((amd / "energy_uj").read_text(), "123456789\n")
+
+    def test_domains_are_bounded_nested_and_separate_from_package_watts(self):
+        binary = self.compile("tests/rapl_fixture.c")
+        zone = "intel-rapl:1"
+        parent = self.zone("intel-rapl", zone, "package-0", 10_000_000)
+        root = "intel-rapl/" + zone
+        core = self.zone(root, zone + ":0", "core", 10_000_000)
+        dram = self.zone(root, zone + ":1", "dram", 10_000_000)
+        self.zone(root, zone + ":2", "gpu", 10_000_000)
+        self.zone(root, "intel-rapl:0:3", "core", 10_000_000)
+        self.zone(root, zone + ":3:0", "dram", 10_000_000)
+        (parent / (zone + ":4")).symlink_to(core, target_is_directory=True)
+
+        def update():
+            for path, after in [(parent, 73_000_000), (core, 50_800_000), (dram, 18_400_000)]:
+                (path / "energy_uj").write_text(f"{after}\n")
+
+        record = self.sample(binary, 3, update)
+        self.assertEqual(record["zones"], [{"zone": zone, "name": "package-0", "watts": 31.5}])
+        self.assertCountEqual(self.domains["zones"], [
+            {"zone": zone + ":0", "name": "package-0/core", "watts": 20.4},
+            {"zone": zone + ":1", "name": "package-0/dram", "watts": 4.2}])
+        self.assertEqual(self.domains["sampled_ms"], record["sampled_ms"])
+        self.assertEqual((self.out / "domains.json").stat().st_mode & 0o777, 0o644)
+        result = self.sample(binary, 3, lambda: (parent / "name").write_text("package-2\n"))
+        self.assertEqual(result["zones"], [])
+        self.assertEqual(self.domains["zones"], [])
 
     def test_final_counter_reads_use_each_zones_actual_elapsed_time(self):
         binary = self.compile("tests/rapl_fixture.c")

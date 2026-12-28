@@ -28,6 +28,9 @@ NVIDIA_SMI = Path("/usr/bin/nvidia-smi")
 NVIDIA_FIELDS = ("pci.bus_id", "name", "power.draw", "power.limit", "temperature.gpu", "utilization.gpu",
                  "utilization.memory", "clocks.current.graphics", "clocks.current.memory", "fan.speed",
                  "memory.used", "memory.total")
+NVIDIA_POWER_FIELDS = ("pci.bus_id", "power.draw.instant", "power.draw.average")
+MATROX_G200 = {"0x0530": "G200EV", "0x0532": "G200eW", "0x0533": "G200EH",
+               "0x0534": "G200eR2", "0x0536": "G200eW3", "0x0538": "G200eH3"}
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", re.ASCII)
 I2C_DEVICE = re.compile(r"[0-9]{1,6}-[0-9a-f]{4}")
 HWMON = re.compile(r"(in|curr|power|temp|fan|freq|humidity)(\d{1,3})_(input|average|cap)")
@@ -165,7 +168,33 @@ def whole(value, low, high):
     return type(value) is int and low <= value <= high
 
 
-def rapl_snapshot(path, now_ms):
+def valid_rapl(zone, name, domains):
+    if not isinstance(zone, str) or not isinstance(name, str):
+        return False
+    if domains:
+        zone, _, child = zone.rpartition(":")
+        name, _, kind = name.rpartition("/")
+        if not re.fullmatch(r"[0-9a-f]{1,8}", child) or kind not in ("core", "dram"):
+            return False
+    return bool(RAPL_ZONE.fullmatch(zone) and PACKAGE_ZONE.fullmatch(name))
+
+
+def rapl_identity(root, zone, name):
+    # A domain number is local to its parent, which need not have the same
+    # index as the physical socket. Verify the canonical path and both names.
+    domain = name in ("core", "dram")
+    parent = zone.parent if domain else zone
+    match = RAPL_ZONE.fullmatch(parent.name)
+    if not match or parent.parent != root / "devices/virtual/powercap" / match[1]:
+        return None
+    if domain:
+        if not zone.name.startswith(parent.name + ":"):
+            return None
+        name = read_text(parent / "name") + "/" + name
+    return name if valid_rapl(zone.name, name, domain) else None
+
+
+def rapl_snapshot(path, now_ms, *, domains=False):
     record = service_record(path, now_ms, ["zones"])
     zones = record["zones"] if record else None
     if not isinstance(zones, list) or len(zones) > 32:
@@ -175,8 +204,7 @@ def rapl_snapshot(path, now_ms):
         if not isinstance(item, dict) or set(item) != {"zone", "name", "watts"}:
             return {}
         zone, name, watts = item["zone"], item["name"], item["watts"]
-        if (not isinstance(zone, str) or not RAPL_ZONE.fullmatch(zone) or zone in result
-                or not isinstance(name, str) or not PACKAGE_ZONE.fullmatch(name)
+        if (not valid_rapl(zone, name, domains) or zone in result
                 or type(watts) not in (int, float) or not 0 <= watts <= 10_000
                 or not (watts * 10.0).is_integer()):
             return {}
@@ -261,8 +289,8 @@ def udev_memory_properties(executable):
     return bounded_query(executable, "info", "--query=property", "--path=/sys/class/dmi/id")
 
 
-def nvidia_query():
-    return bounded_query(NVIDIA_SMI, "--query-gpu=" + ",".join(NVIDIA_FIELDS), "--format=csv,noheader,nounits")
+def nvidia_query(fields=NVIDIA_FIELDS):
+    return bounded_query(NVIDIA_SMI, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits")
 
 
 def bounded_query(executable, *args):
@@ -754,7 +782,7 @@ def sleeping_gpu(device):
     return read_text(device / "power/runtime_status") in ("suspended", "suspending")
 
 
-def nvidia_cards(data):
+def nvidia_cards(data, columns=NVIDIA_FIELDS):
     """NVML enumeration order is not stable. Join only unambiguous PCI addresses."""
     cards = {}
     for line in data.splitlines():
@@ -762,9 +790,9 @@ def nvidia_cards(data):
         slot = fields[0].lower()
         if len(slot) == 16 and slot.startswith("0000"):
             slot = slot[4:]
-        if len(fields) != len(NVIDIA_FIELDS) or not PCI.fullmatch(slot) or int(slot[8:10], 16) > 31:
+        if len(fields) != len(columns) or not PCI.fullmatch(slot) or int(slot[8:10], 16) > 31:
             continue
-        cards[slot] = None if slot in cards else dict(zip(NVIDIA_FIELDS, fields))
+        cards[slot] = None if slot in cards else dict(zip(columns, fields))
     return {slot: card for slot, card in cards.items() if card}
 
 
@@ -774,14 +802,37 @@ def vram_row(used, total, source):
     return None
 
 
+def nvidia_value(raw, lo, hi):
+    if re.fullmatch(r"-?[0-9]{1,12}(?:\.[0-9]{1,9})?", raw):
+        number = float(raw)
+        if lo <= number <= hi:
+            return number
+    return None
+
+
+def extra_nvidia_draw(collector, missing):
+    # Older drivers reject the entire query for an unknown field. Keep it
+    # separate and back off if the driver has no additional measurements.
+    if not missing or not collector.nvidia_power_query or time.monotonic() < collector.next_power_probe:
+        return
+    cards = nvidia_cards(collector.nvidia_power_query() or "", NVIDIA_POWER_FIELDS)
+    found = False
+    for slot, row in missing.items():
+        if slot in cards:
+            for field in NVIDIA_POWER_FIELDS[1:]:
+                watts = nvidia_value(cards[slot][field], 0, 10000)
+                if watts is not None:
+                    row.update(value=watts, status="", source="nvidia-smi/" + field,
+                               method="driver_avg" if field.endswith(".average") else "reading")
+                    found = True
+                    break
+    if not found:
+        collector.next_power_probe = time.monotonic() + 60
+
+
 def nvidia_rows(card, known):
     def value(field, lo, hi):
-        raw = card[field]
-        if re.fullmatch(r"-?[0-9]{1,12}(?:\.[0-9]{1,9})?", raw):
-            number = float(raw)
-            if lo <= number <= hi:
-                return number
-        return None
+        return nvidia_value(card[field], lo, hi)
 
     for field, label, kind, low, high, aliases in (
         ("power.draw", "GPU power", "power", 0, 10000, ("power1_input", "power1_average", "energy1_input")),
@@ -869,8 +920,9 @@ def platform_graphics(root, hardware):
                                        "reading", f"devfreq/{path.name}/cur_freq", status))
 
 
-def graphics(root, hardware, query):
+def graphics(collector, hardware):
     """PCI covers headless cards too. DRM supplies optional driver files, not identity."""
+    root, query = collector.sysfs, collector.nvidia_query
     platform_graphics(root, hardware)
     cards, devices, blocked = {}, {}, set()
     for card in entries(root / "class/drm"):
@@ -893,7 +945,7 @@ def graphics(root, hardware, query):
     vendors = {slot: read_text(dev / "vendor").lower() for slot, dev in devices.items()}
     sleeping = {slot for slot, dev in devices.items() if sleeping_gpu(dev)}
     # One global query can wake a runtime-suspended notebook dGPU. Skip it in that case.
-    smi = {}
+    smi, missing = {}, {}
     possible = (root != Path("/sys") or "0x10de" in vendors.values() or Path("/dev/nvidiactl").exists()
                 or Path("/proc/driver/nvidia/gpus").exists())
     if query and possible and not any(vendors[s] == "0x10de" for s in sleeping):
@@ -909,7 +961,9 @@ def graphics(root, hardware, query):
         model = GPU_VENDORS.get(vendor, "PCI") + " GPU"
         if device:
             code = read_text(device / "device").lower()
-            if re.fullmatch(r"0x[0-9a-f]{4}", code):
+            if vendor == "0x102b" and code in MATROX_G200:
+                model = "Matrox " + MATROX_G200[code]
+            elif re.fullmatch(r"0x[0-9a-f]{4}", code):
                 model += " " + code
         if aliases:
             group = aliases[0]
@@ -926,7 +980,10 @@ def graphics(root, hardware, query):
                 name = clean(card["name"])
                 if name and name != "N/A":
                     group["label"] = clean(name if "nvidia" in name.lower() else "NVIDIA " + name)
-                rows.extend(nvidia_rows(card, known))
+                for row in nvidia_rows(card, known):
+                    rows.append(row)
+                    if row["kind"] == "power" and row["value"] is None:
+                        missing[slot] = row
             elif (vendor == "0x10de" and smi and
                   known.isdisjoint(("power1_input", "power1_average", "energy1_input"))):
                 rows.append(sample("nvidia/power.draw", "GPU power", "power", None, "reading", "nvidia-smi/power.draw"))
@@ -937,6 +994,7 @@ def graphics(root, hardware, query):
         if not rows:
             status = "sleeping" if slot in sleeping else "unavailable"
             rows.append(sample("gpu/telemetry", "GPU telemetry", "availability", None, "reading", "PCI " + slot, status))
+    extra_nvidia_draw(collector, missing)
 
 
 def add_power_totals(power, hardware):
@@ -987,7 +1045,9 @@ def add_power_totals(power, hardware):
         # PSys is a platform measurement, never another term in the component sum.
         row = platform["psys"][2]
         row.update(label="Total System Power Draw", source="Platform (PSys) · " + row["source"])
-    elif gpus and packages:
+    elif gpus and packages and not any(
+            g["kind"] == "system" and any(r["kind"] == "power" and r["value"] is not None and r["value"] >= 0
+                                          for r in g["sensors"]) for g in hardware):
         cpu, cpu_status = total(packages)
         estimate = None if cpu is None or gpu is None else cpu + gpu
         system = make_group("system:power", "system", "System", "CPU + GPU")
@@ -1010,9 +1070,12 @@ class Collector:
         self.base_ratio = None
         self.amd_names = {}
         self.nvidia_query = None
+        self.nvidia_power_query = None
+        self.next_power_probe = 0
         if self.sysfs == Path("/sys"):
             if NVIDIA_SMI.is_file():
                 self.nvidia_query = nvidia_query
+                self.nvidia_power_query = lambda: nvidia_query(NVIDIA_POWER_FIELDS)
             self.amd_names = amdgpu_names(Path("/usr/share/libdrm/amdgpu.ids"))
             fields = {}
             self.cpuinfo = Path("/proc/cpuinfo")
@@ -1041,6 +1104,8 @@ class Collector:
             return make_group(key, "cpu", self.cpu or chip, tag)
         if driver.startswith(BOARD_PREFIXES) or BOARD_THERMAL.fullmatch(driver):
             return make_group(key, "board", self.board or chip, tag)
+        if driver in ("mpt2sas", "mpt3sas", "mpi3mr"):
+            return make_group(key, "storage", "SAS controller", tag)
         if chip in ("nvme", "drivetemp"):
             return make_group(key, "storage", read_text(device / "model") or chip, tag)
         return make_group(key, "other", chip, tag)
@@ -1200,6 +1265,16 @@ class Collector:
                     rows.append(sample(filename, f"{label or stem} limit", "limit",
                                        None if raw is None else raw / 1_000_000,
                                        "limit", f"{chip}/{filename}", status))
+            if chip in ("power_meter", "acpi_power_meter"):
+                # ACPI meters can cover a subset of the system. Do not call this wall power.
+                battery = read_text(path / "power1_is_battery")
+                if battery == "1":
+                    group.update(kind="supply", label="ACPI battery meter")
+                elif battery in ("", "0"):
+                    group.update(kind="system", label="System", detail="ACPI power meter")
+                    for row in group["sensors"]:
+                        if row["id"] in ("power1_average", "power1_input") and row["label"] == "power1":
+                            row["label"] = "ACPI meter power"
             group["sensors"].extend(pmbus_estimates(pmbus, chip))
             if chip == "amdgpu" and not sleeping:
                 gfx = any(row["id"] == "in0_input" and row["value"] is not None for row in group["sensors"])
@@ -1272,7 +1347,7 @@ class Collector:
 
     def powercap(self):
         groups, next_energy = {}, {}
-        cached_rapl = None
+        cached_rapl = {}
         zones = sorted(self.zone_paths(), key=lambda path: natural(path.name))
         for zone in zones:
             raw_name = clean(read_text(zone / "name"), 48)
@@ -1311,14 +1386,16 @@ class Collector:
                     next_energy[zone] = (now, energy, top)
                     value = self.delta_watts(self.energy.get(zone), now, energy, top)
                     status = "warming"
-                elif status == "denied" and self.rapl_cache is not None and package:
-                    identity = RAPL_ZONE.fullmatch(zone.name)
-                    if identity and zone.parent == self.sysfs / "devices/virtual/powercap" / identity[1]:
-                        if cached_rapl is None:
-                            cached_rapl = rapl_snapshot(self.rapl_cache, self.boot_ms())
+                elif status == "denied" and self.rapl_cache is not None:
+                    identity = rapl_identity(self.sysfs, zone, raw_name)
+                    if identity:
+                        is_child = not package
+                        if is_child not in cached_rapl:
+                            path = self.rapl_cache.with_name("domains.json") if is_child else self.rapl_cache
+                            cached_rapl[is_child] = rapl_snapshot(path, self.boot_ms(), domains=is_child)
                         method, source, status = "rapl_service", "omarchy-hwinfo-rapl", "sampler_unavailable"
-                        cached_row = cached_rapl.get(zone.name)
-                        if cached_row and cached_row[0] == raw_name:
+                        cached_row = cached_rapl[is_child].get(zone.name)
+                        if cached_row and cached_row[0] == identity:
                             _, value, stamp = cached_row
                 row = sample(f"{zone.name}/energy_uj", f"{domain} power", "power", value, method, source, status)
                 if stamp is not None:
@@ -1334,6 +1411,11 @@ class Collector:
                                    None if raw is None or raw < 0 else raw / 1_000_000, "limit",
                                    f"powercap/{filename}", status))
         self.energy = next_energy
+        for key, group in groups.items():
+            if group["kind"] in ("memory", "gpu") and key.count(":") == 2:
+                parent = groups.get(key.rsplit(":", 1)[0])
+                if parent and parent["label"].startswith("CPU package "):
+                    group["detail"] = parent["label"] + " · " + group["detail"]
         return (group for group in groups.values() if group["sensors"])
 
     @staticmethod
@@ -1423,7 +1505,65 @@ class Collector:
                         f"intel_uncore_frequency/{directory} × {'base clock' if self.base_ratio else '100 MHz'}",
                         status, sample_ms)
 
-    def cpu_frequencies(self, package):
+    def split_sockets(self, power, hardware, readings, topology):
+        """Join by topology, never by hwmon, policy, or RAPL enumeration order."""
+        domains = {(socket, die) for socket, die, _ in topology.values()}
+        sockets = {socket for socket, _ in domains}
+        if len(sockets) < 2 or len(domains) != len(sockets):
+            return
+        # coretemp can report logical dies as Package ids. Require a bijection,
+        # matching physical and die IDs and an unambiguous local core set.
+        chips = [g for g in hardware if g["id"].startswith("hwmon:coretemp:")]
+        sensors = {}
+        for group in chips:
+            ids = [int(m[1]) for r in group["sensors"] if r["kind"] == "temperature"
+                   and (m := re.fullmatch(r"Package id ([0-9]{1,6})", r["label"]))]
+            if len(ids) == 1:
+                sensors[ids[0]] = group
+        if len(chips) != len(sockets) or sensors.keys() != sockets or any(s != d for s, d in domains):
+            sensors.clear()
+        for socket, die in sorted(domains):
+            title = f"CPU package {socket}"
+            packages = [g for g in power if g["kind"] == "cpu_power" and g["label"] == title]
+            if len(packages) > 1:
+                continue  # Don't pick one of several overlapping controllers.
+            package = packages[0] if packages else make_group("", "cpu", title, "")
+            if not packages:
+                power.append(package)
+            package.update(id=f"cpu:package:{socket}", kind="cpu",
+                           label=clean(f"{title} · {self.cpu}") if self.cpu else title)
+            details = [package["detail"]]
+            cores = {c for s, _, c in topology.values() if s == socket}
+            thermal = {}
+            group = sensors.get(socket)
+            if group:
+                for row in group["sensors"]:
+                    m = re.fullmatch(r"Core ([0-9]{1,6})", row["label"])
+                    if m and row["kind"] == "temperature":
+                        core = int(m[1])
+                        if core not in cores or core in thermal:
+                            thermal.clear()
+                            break
+                        thermal[core] = "coretemp/" + row["id"]
+                if thermal:
+                    details.append("coretemp")
+                    package["sensors"].extend({**r, "id": "coretemp/" + r["id"]} for r in group["sensors"])
+                    group["sensors"].clear()
+            for core in sorted(cores):
+                row = readings.pop(f"cpufreq:{socket}:{die}:{core}", None)
+                if row:
+                    if "CPUFreq" not in details:
+                        details.append("CPUFreq")
+                    row["label"] = f"Core {core} frequency"
+                    if core in thermal:
+                        row["coreTempId"] = thermal[core]
+                    package["sensors"].append(row)
+            ring = readings.pop(f"clock:ring:{socket}:{die}", None)
+            if ring:
+                package["sensors"].append(ring)
+            package["detail"] = clean(" · ".join(filter(None, details)))
+
+    def cpu_frequencies(self, package, power, hardware):
         cpus = self.sysfs / "devices/system/cpu"
         policies = [p for p in entries(cpus / "cpufreq") if re.fullmatch(r"policy[0-9]{1,6}", p.name)]
         present = cpu_numbers(read_text(cpus / "present", 4096))
@@ -1489,6 +1629,8 @@ class Collector:
 
         if not policies:
             readings.update((row["id"], row) for row in reported_clocks(self.cpuinfo))
+        if package is None and len(topology) == len(present):
+            self.split_sockets(power, hardware, readings, topology)
         if not readings:
             return None
         if package is not None:
@@ -1496,8 +1638,12 @@ class Collector:
             return None
         sockets = {socket for socket, _ in domains}
         detail = "/proc/cpuinfo" if any(k.startswith("cpuinfo:") for k in readings) else "CPUFreq"
+        if all(k.startswith("clock:") for k in readings):
+            detail = "Package clocks"
         group = make_group("cpu:frequency", "cpu", self.cpu or "CPU frequencies", detail)
-        if len(sockets) == 1 and len(topology) == len(present):
+        if len(sockets) > 1 and list(readings) == ["clock:base"]:
+            group.update(label="CPU reference clock", detail="TSC-derived")
+        elif len(sockets) == 1 and len(topology) == len(present):
             socket = next(iter(sockets))
             group.update(id=f"cpu:package:{socket}", label=self.cpu or f"CPU package {socket}")
         group["sensors"].extend(readings.values())
@@ -1544,7 +1690,7 @@ class Collector:
             board["sensors"].append(sample("board/telemetry", "Board telemetry", "availability", None,
                                             "reading", "hwmon / thermal"))
             hardware.append(board)
-        graphics(self.sysfs, hardware, self.nvidia_query)
+        graphics(self, hardware)
         add_power_totals(power, hardware)
         packages = [group for group in power if re.fullmatch(r"CPU package [0-9]+", group["label"])]
         profile_package = (packages[0] if len(packages) == 1 and packages[0]["id"].startswith("powercap:intel-rapl:")
@@ -1552,7 +1698,7 @@ class Collector:
         combined_cpu = self.merge_cpu_package(power, hardware, packages)
         if combined_cpu or profile_package:
             self.group_profile_cpu_rails(combined_cpu or profile_package, hardware)
-        clocks = self.cpu_frequencies(combined_cpu)
+        clocks = self.cpu_frequencies(combined_cpu, power, hardware)
         if clocks:
             hardware.append(clocks)
         if self.cpu and not any(g["kind"] in ("cpu", "cpu_power") and g["sensors"] for g in power + hardware):

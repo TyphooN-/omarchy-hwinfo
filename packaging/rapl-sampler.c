@@ -21,6 +21,7 @@
 #define POWERCAP_TREE "/sys/devices/virtual/powercap"
 #define UNCORE_TREE "/sys/devices/system/cpu/intel_uncore_frequency"
 #define MAX_ZONES 32
+#define MAX_SAMPLES (2 * MAX_ZONES)
 #define MAX_DIRECTORY_ENTRIES 256
 #define SAMPLE_MS 2000
 #define MAX_INTERVAL_MS 4000
@@ -33,7 +34,8 @@ static const char *const controllers[] = {"intel-rapl", "intel-rapl-mmio", "inte
 
 struct zone {
     int fd;
-    char id[32];
+    const struct zone *parent;
+    char id[40];
     char name[32];
     uint64_t energy;
     uint64_t top;
@@ -120,7 +122,63 @@ static void close_zones(struct zone *zones, size_t count)
         close(zones[i].fd);
 }
 
-static size_t start_zones(int tree, struct zone zones[MAX_ZONES])
+static bool begin_zone(struct zone *zone, int directory, const char *id, const struct zone *parent)
+{
+    if (strlen(id) >= sizeof zone->id)
+        return false;
+    zone->fd = openat(directory, id, DIRECTORY_FLAGS);
+    if (zone->fd < 0)
+        return false;
+    if (!read_line(zone->fd, "name", zone->name, sizeof zone->name) ||
+        (parent ? (strcmp(zone->name, "core") != 0 && strcmp(zone->name, "dram") != 0)
+                : !package_name(zone->name)) ||
+        !read_number(zone->fd, "max_energy_range_uj", &zone->top) ||
+        !read_number(zone->fd, "energy_uj", &zone->energy) || zone->energy >= zone->top ||
+        (zone->start_ms = boot_millis()) < 0) {
+        close(zone->fd);
+        return false;
+    }
+    zone->parent = parent;
+    memcpy(zone->id, id, strlen(id) + 1);
+    return true;
+}
+
+/* Only immediate core/DRAM children of already admitted packages. Reserve
+ * separate capacity so extra domains cannot displace package samples. */
+static size_t start_domains(struct zone zones[MAX_SAMPLES], size_t packages)
+{
+    size_t count = packages;
+    for (size_t i = 0; i < packages; ++i) {
+        const struct zone *parent = &zones[i];
+        int fd = fcntl(parent->fd, F_DUPFD_CLOEXEC, 3);
+        if (fd < 0)
+            continue;
+        DIR *directory = fdopendir(fd);
+        if (!directory) {
+            close(fd);
+            continue;
+        }
+        for (unsigned seen = 0; seen < MAX_DIRECTORY_ENTRIES; ++seen) {
+            struct dirent *entry = readdir(directory);
+            if (!entry)
+                break;
+            struct zone child = {0};
+            if (!zone_id(entry->d_name, parent->id) || !begin_zone(&child, fd, entry->d_name, parent))
+                continue;
+            if (count - packages == MAX_ZONES) {
+                close(child.fd);
+                closedir(directory);
+                close_zones(zones + packages, count - packages);
+                return packages;
+            }
+            zones[count++] = child;
+        }
+        closedir(directory);
+    }
+    return count;
+}
+
+static size_t start_zones(int tree, struct zone zones[MAX_SAMPLES])
 {
     size_t count = 0;
     for (size_t i = 0; i < sizeof controllers / sizeof controllers[0]; ++i) {
@@ -138,28 +196,20 @@ static size_t start_zones(int tree, struct zone zones[MAX_ZONES])
                 break;
             if (!zone_id(entry->d_name, controllers[i]))
                 continue;
-            struct zone zone = {.fd = openat(fd, entry->d_name, DIRECTORY_FLAGS)};
-            if (zone.fd < 0)
+            struct zone zone = {0};
+            if (!begin_zone(&zone, fd, entry->d_name, NULL))
                 continue;
-            if (!read_line(zone.fd, "name", zone.name, sizeof zone.name) || !package_name(zone.name) ||
-                !read_number(zone.fd, "max_energy_range_uj", &zone.top) ||
-                !read_number(zone.fd, "energy_uj", &zone.energy) || zone.energy >= zone.top ||
-                (zone.start_ms = boot_millis()) < 0) {
-                close(zone.fd);
-                continue;
-            }
             if (count == MAX_ZONES) {
                 close(zone.fd);
                 closedir(directory);
                 close_zones(zones, count);
                 return 0;
             }
-            memcpy(zone.id, entry->d_name, strlen(entry->d_name) + 1);
             zones[count++] = zone;
         }
         closedir(directory);
     }
-    return count;
+    return start_domains(zones, count);
 }
 
 static bool delta_deciwatts(uint64_t before, uint64_t after, uint64_t top, int64_t elapsed, unsigned *tenths)
@@ -183,16 +233,23 @@ static bool delta_deciwatts(uint64_t before, uint64_t after, uint64_t top, int64
     return true;
 }
 
-static int finish_zones(int output, const struct zone *zones, size_t count, int64_t sampled_ms)
+static int finish_zones(int output, const struct zone *zones, size_t count, int64_t sampled_ms, bool domains)
 {
     struct record record;
-    if (sampled_ms < 0 || !record_start(&record, output, ".power.json.pending", "power.json"))
+    const char *path = domains ? "domains.json" : "power.json";
+    const char *pending = domains ? ".domains.json.pending" : ".power.json.pending";
+    if (sampled_ms < 0 || !record_start(&record, output, pending, path))
         return 1;
     fprintf(record.stream, "{\"version\":1,\"sampled_ms\":%" PRId64 ",\"zones\":[", sampled_ms);
     const char *separator = "";
     for (size_t i = 0; i < count; ++i) {
         const struct zone *zone = &zones[i];
+        const struct zone *parent = zone->parent;
+        if ((parent != NULL) != domains)
+            continue;
         char name[sizeof zone->name];
+        if (parent && (!read_line(parent->fd, "name", name, sizeof name) || strcmp(name, parent->name) != 0))
+            continue;
         uint64_t after, top;
         unsigned tenths;
         if (!read_line(zone->fd, "name", name, sizeof name) || strcmp(name, zone->name) != 0 ||
@@ -203,8 +260,9 @@ static int finish_zones(int output, const struct zone *zones, size_t count, int6
         int64_t end_ms = boot_millis();
         if (end_ms < 0 || !delta_deciwatts(zone->energy, after, top, end_ms - zone->start_ms, &tenths))
             continue;
-        fprintf(record.stream, "%s{\"zone\":\"%s\",\"name\":\"%s\",\"watts\":%u.%u}",
-                separator, zone->id, zone->name, tenths / 10, tenths % 10);
+        fprintf(record.stream, "%s{\"zone\":\"%s\",\"name\":\"%s%s%s\",\"watts\":%u.%u}",
+                separator, zone->id, parent ? parent->name : "", parent ? "/" : "", zone->name,
+                tenths / 10, tenths % 10);
         separator = ",";
     }
     fputs("]}\n", record.stream);
@@ -323,7 +381,9 @@ static int finish(int output, int uncore, const struct zone *zones, size_t count
     struct tick end;
     /* Before the counters, because a slow read there must not stretch this interval. */
     uint64_t khz = read_tick(&end) ? tsc_khz(start, &end) : 0;
-    int power = finish_zones(output, zones, count, boot_millis());
+    int64_t stamp = boot_millis();
+    int power = finish_zones(output, zones, count, stamp, false);
+    power |= finish_zones(output, zones, count, stamp, true);
     return finish_clocks(output, uncore, khz) | power;
 }
 
@@ -362,7 +422,7 @@ int main(int argc, char **argv)
         close(uncore);
         uncore = -1;
     }
-    struct zone zones[MAX_ZONES];
+    struct zone zones[MAX_SAMPLES];
     size_t count = start_zones(tree, zones);
     close(tree);
     struct tick start;

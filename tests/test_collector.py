@@ -380,6 +380,60 @@ class SysfsTest(unittest.TestCase):
         self.assertEqual((clock["kind"], clock["value"], clock["status"]), ("cpu_clock", None, "unavailable"))
         self.assertNotIn("coreTempId", clock)
 
+    def test_multi_socket_base_clock_is_not_a_third_processor(self):
+        self.cpu_topology(0, 1)
+        for i in range(2):
+            self.put(f"devices/system/cpu/cpu{i}/topology", die_id=i, core_id=0)
+            self.put(f"class/powercap/intel-rapl:{i}", name=f"package-{i}", power_uw=46_000_000)
+        collector = self.rapl_fixture()
+        collector.base_ratio = 27
+        collector.cpu = "Test CPU @ 2.70GHz"
+        groups = collector.snapshot()["groups"]
+        clock, = [g for g in groups if any(r["id"] == "clock:base" for r in g["sensors"])]
+        self.assertEqual(clock["label"], "CPU reference clock")
+        self.assertEqual(sum(collector.cpu in g["label"] for g in groups), 2)
+
+    def test_socket_local_pairing_requires_unambiguous_coretemp_devices(self):
+        root = "devices/system/cpu"
+        self.cpu_topology(0, 1)
+        for i in range(2):
+            self.put(f"{root}/cpu{i}/topology", die_id=i, core_id=8)
+            self.put(f"{root}/cpufreq/policy{i}", affected_cpus=i, scaling_cur_freq=1_500_000 + i * 100_000)
+            self.put(f"class/hwmon/hwmon{1-i}", name="coretemp", temp1_label=f"Package id {i}",
+                     temp1_input=39_000, temp2_label="Core 8", temp2_input=34_000 + i * 1000)
+            self.put(f"class/powercap/intel-rapl:{1-i}", name=f"package-{i}", power_uw=40_000_000 + i * 1_000_000)
+            self.put(f"class/powercap/intel-rapl:{1-i}:1", name="dram", power_uw=4_000_000)
+        groups = self.snapshot()["groups"]
+        for i in range(2):
+            package, = [g for g in groups if g["id"] == f"cpu:package:{i}"]
+            self.assertIn(f"CPU package {i}", package["label"])
+            rows = {r["label"]: r for r in package["sensors"]}
+            self.assertEqual(rows["Package power"]["value"], 40 + i)
+            self.assertEqual(rows["Core 8"]["value"], 34 + i)
+            self.assertEqual(rows["Core 8 frequency"]["value"], 1500 + 100 * i)
+            self.assertEqual(rows["Core 8 frequency"]["coreTempId"], rows["Core 8"]["id"])
+            mem, = [g for g in groups if g["id"] == f"powercap:intel-rapl:{1-i}:1"]
+            self.assertIn(f"CPU package {i}", mem["detail"])
+        self.put("class/hwmon/hwmon0", temp1_label="Package id 0")
+        self.assertFalse(any("coreTempId" in r for g in self.snapshot()["groups"] for r in g["sensors"]))
+
+    def test_acpi_meter_is_not_a_component_or_an_estimate(self):
+        self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=46_000_000)
+        self.put("class/hwmon/hwmon0", name="amdgpu", power1_input=15_000_000)
+        self.put("class/hwmon/hwmon1", name="power_meter", power1_is_battery=0,
+                 power1_average=340_000_000, power1_cap=560_000_000)
+
+        def system():
+            return [(r["label"], r["value"], r["method"]) for g in self.snapshot()["groups"]
+                    for r in g["sensors"] if g["kind"] == "system" and r["kind"] == "power"]
+        self.assertEqual(system(), [("ACPI meter power", 340, "driver_avg")])
+        self.put("class/hwmon/hwmon1", power1_is_battery=1)
+        self.assertEqual(system(), [("Total System Power Draw", 61, "package_gpu")])
+        self.put("class/hwmon/hwmon1", power1_is_battery=0)
+        self.put("class/powercap/intel-rapl:1", name="psys", power_uw=98_000_000)
+        self.assertCountEqual(system(), [("Total System Power Draw", 98, "reading"),
+                                         ("ACPI meter power", 340, "driver_avg")])
+
     def test_cpu_group_refuses_unknown_multiple_or_conflicting_packages(self):
         self.cpu_topology(0, 1)
         other = self.sysfs / "devices/system/cpu/cpu1/topology/physical_package_id"
@@ -567,6 +621,39 @@ class SysfsTest(unittest.TestCase):
             "intel-rapl:0:0/energy_uj": (None, "counter", "denied", None),
         })
         self.assertIn("CPU package 1 · die 2", [group["label"] for group in groups])
+
+    def test_service_domains_require_exact_parent_and_never_inflate_package(self):
+        from collector import read_int
+
+        parent = self.rapl_zone("intel-rapl:1", "package-0")
+        child = parent.relative_to(self.sysfs)
+        for i, name in enumerate(("core", "dram")):
+            self.put(child / f"intel-rapl:1:{i}", name=name, energy_uj=1_000_000)
+        collector = self.rapl_fixture()
+        collector.rapl_cache.write_text(json.dumps({"version": 1, "sampled_ms": 78_000, "zones": [
+            {"zone": "intel-rapl:1", "name": "package-0", "watts": 31.5}]}))
+        domains = collector.rapl_cache.with_name("domains.json")
+        record = {"version": 1, "sampled_ms": 78_000, "zones": [
+            {"zone": "intel-rapl:1:0", "name": "package-0/core", "watts": 20.4},
+            {"zone": "intel-rapl:1:1", "name": "package-0/dram", "watts": 4.2}]}
+
+        def values():
+            domains.write_text(json.dumps(record))
+            with patch("collector.read_int", side_effect=lambda p: (None, "denied") if p.name == "energy_uj" else read_int(p)):
+                return {r["label"]: r for g in collector.snapshot()["groups"] for r in g["sensors"]}
+        valid = values()
+        self.assertEqual(valid["Package power"]["value"], 31.5)
+        self.assertEqual(valid["CPU core domain power"]["value"], 20.4)
+        self.assertEqual(valid["DRAM domain power"]["value"], 4.2)
+        self.assertEqual(valid["DRAM domain power"]["sampleMs"], 78_000)
+        self.assertEqual(valid["DRAM domain power"]["method"], "rapl_service")
+        record["zones"][0]["name"] = "package-1/core"
+        self.assertIsNone(values()["CPU core domain power"]["value"])
+        record["sampled_ms"] = 71_999
+        self.assertIsNone(values()["DRAM domain power"]["value"])
+        self.assertEqual(values()["Package power"]["value"], 31.5)
+        direct = {r["label"]: r for g in collector.snapshot()["groups"] for r in g["sensors"]}
+        self.assertEqual(direct["CPU core domain power"]["method"], "counter")
 
     def test_rapl_service_rejects_stale_future_wrong_or_untrusted_cache(self):
         from collector import read_int

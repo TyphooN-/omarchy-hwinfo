@@ -107,7 +107,7 @@ int main(int argc, char **argv)
     int uncore = open(argv[3], DIRECTORY_FLAGS);  /* Not every host has this driver. */
     if (tree < 0 || output < 0)
         return 2;
-    struct zone zones[MAX_ZONES];
+    struct zone zones[MAX_SAMPLES];
     size_t count = start_zones(tree, zones);
     struct tick start;
     if (!read_tick(&start))

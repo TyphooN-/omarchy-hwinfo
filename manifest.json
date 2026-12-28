@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "typhoon.hwinfo",
   "name": "Hardware Sensors",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "author": "TyphooN",
   "description": "Live hardware sensors and read-only memory module details.",
   "kinds": ["bar-widget"],

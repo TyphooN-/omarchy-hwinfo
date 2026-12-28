@@ -15,7 +15,7 @@ Use `←` and `→` to cycle through the views. **Current / Min / Max / Avg** sh
 
 Click **Compact** or **Expand** (or press `S`) to switch sizes without changing the selected view, collapsed groups, or statistics. Expanded is the default and grows to fit the rows up to the monitor's available height. Compact limits the panel's width and height. In both sizes, the controls stay visible. In Memory, scroll past live readings to see timings and slot details. `Page Up`, `Page Down`, `Home` and `End` move through long views.
 
-On systems with one confirmed CPU package, its power, limits, CPU voltages and temperatures share one collapsible device heading, like the GPU sections. The same heading is used in each view that has matching rows. When Linux cannot establish a single package, CPU sensor sources stay separate rather than assigning a reading to the wrong socket.
+On systems with one confirmed CPU package, its power, limits, CPU voltages and temperatures share one collapsible device heading, like the GPU sections. The same heading is used in each view that has matching rows. On multi-socket hosts the plugin separates CPU packages by physical ID. It pairs core clocks and temperatures only when topology and `coretemp` agree on a unique socket and core. Linux core IDs can have gaps. Ambiguous sources stay separate.
 
 **All sensors** and **CPU** show the CPU frequency in MHz on the matching core’s temperature row when Linux identifies an unambiguous match on a single-die `coretemp` device. Otherwise, CPU frequencies keep their own rows. **Electrical** shows the clocks in the CPU section with current, minimum, maximum, and average readings. **Temperature** shows no clocks.
 
@@ -40,13 +40,30 @@ cd omarchy-hwinfo
 bash install.sh
 ```
 
-The default install builds a local Arch package and asks for administrator authorization to install it and enable two timers. `omarchy-hwinfo-rapl.timer` shares package watts rounded to 0.1 W, the TSC rate and current uncore ratios locally. `omarchy-hwinfo-memory.timer` shares selected memory-controller fields once a minute on supported hardware. The installer does not grant privileges to the widget or change the raw counter's permissions. Initial watts can take a few seconds to appear. Update readers alongside the sampler: older readers expect integers. With an older sampler the new widget shows `.0` for whole-watt samples. Unsupported hardware still shows its other sensors.
+The default install builds a local Arch package and asks for administrator authorization to install it and enable two timers. `omarchy-hwinfo-rapl.timer` shares package, core-domain and DRAM watts rounded to 0.1 W, the TSC rate and current uncore ratios locally. `omarchy-hwinfo-memory.timer` shares selected memory-controller fields once a minute on supported hardware. The installer does not grant privileges to the widget or change the raw counter's permissions. Initial watts can take a few seconds to appear. Update readers alongside the sampler: older readers expect integers. With an older sampler the new widget shows `.0` for whole-watt samples. Unsupported hardware still shows its other sensors.
 
 - **No administrator access:** `bash install.sh --widget-only` does not install or change the system readers or timers. Direct Linux readings still work. Omarchy's generic Git plugin installer also installs only the widget.
 - **Update:** Pull the updated source in this checkout and rerun `bash install.sh`. An existing widget keeps its bar placement and enabled/disabled setting. The installer prints a backup path and restarts Omarchy's shell to load changed widget files; open applications are not restarted. Rerun the installer if first-time widget registration was interrupted.
 - **Stop both readers:** `sudo systemctl disable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer`. New reads reject power and clock samples older than eight seconds and timing samples older than 150 seconds. Direct readings still work. To remove the companion package too, run `sudo pacman -R omarchy-hwinfo-rapl`. To hide the widget without deleting it, run `omarchy plugin disable typhoon.hwinfo`.
 
 See [CPU package power](docs/cpu-package-power.md) for the sampler's permission model and verification limits.
+
+### Headless power and clock sampler
+
+On a headless x86-64 Arch host with systemd 253+, `base-devel`, `jq` and
+`sudo`, run these from a reviewed **omarchy-hwinfo 1.9.0 or newer** source
+directory on the monitored machine as your regular user:
+
+```bash
+bash install.sh --sampler-only
+systemctl is-active omarchy-hwinfo-rapl.timer
+```
+
+This builds and installs the same system package with administrator approval
+and enables only the power/clock timer. It does not require Omarchy, register
+a widget or enable or disable the memory timer. Allow a few seconds for
+`/run/omarchy-hwinfo/` to receive fresh samples. The timer cannot create
+power domains the kernel does not expose.
 
 ## Hardware coverage and missing readings
 
@@ -65,6 +82,11 @@ no readings here. It has no unit and is never treated as zero watts.
   leaves PCI discovery and native sensors intact. To avoid waking a sleeping
   NVIDIA GPU, the all-card query is skipped while one is runtime-suspended.
   Nouveau uses the kernel's sensor interfaces; it does not require NVIDIA tools.
+  If both hwmon and `power.draw` lack a reading, a separate query tries
+  `power.draw.instant` then `power.draw.average` for that PCI address. The
+  collector waits a minute before retrying if neither field returns a usable
+  reading on any missing card. A working temperature sensor or a power limit
+  does not mean the GPU reports actual watts.
 - **AMD and Intel graphics:** AMDGPU can report GPU and memory-controller load
   and VRAM use in addition to `hwmon` readings. Intel i915 and Xe can report
   actual GT clocks via DRM. GPU `devfreq` clocks on platforms such as Mali
@@ -93,14 +115,14 @@ only what the hardware, drivers and current user allow.
 | Linux `hwmon` | Power, voltages, current, temperatures, fan RPM, clocks and humidity | Instantaneous power is preferred when reported; otherwise the driver’s average is labeled. Configured caps are separate rows, not draw. GPUs retain their PCI address even when model names match. |
 | Linux [CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html) | CPU frequencies | Prefers the hardware reading. **Scaling** is the driver-reported fallback, which may be the last requested rate. **Shared** means one CPUFreq policy supplies the reading for more than one physical core, not that each was measured independently. |
 | Intel base clock and [uncore frequency](https://docs.kernel.org/admin-guide/pm/intel_uncore_frequency_scaling.html) | Base clock (BCLK), ring or uncore MHz in Electrical and All | On supported Sandy Bridge through Broadwell CPUs, BCLK is the TSC rate divided by the nominal CPU ratio; the MS-7883 profile rounds to the nearest 1/32 MHz. The kernel reports the current uncore multiplier (MSR `0x621` on this Xeon) scaled by 100 MHz. Ring MHz uses BCLK instead. If the CPU has no supported BCLK calculation, the uncore row uses the driver's nominal scale. |
-| Intel/AMD `powercap` | Available package and subdomain readings and power limits | For energy-only counters, watts are the change in joules divided by elapsed time. Protected package counters use the installed sampler when available; those readings are labeled **RAPL service average**. Package and subdomain readings can overlap. |
+| Intel/AMD `powercap` | Available package and subdomain readings and power limits | For energy-only counters, watts are the change in joules divided by elapsed time. Protected package and immediate `core` and `dram` counters use the installed sampler when available; those readings are labeled **RAPL service average**. Package and subdomain readings can overlap. |
 | AMD Navi 21 firmware | SoC and memory VID for supported `gpu_metrics` v1.3 tables; GFX VID when core voltage is unavailable | These are voltage requests reported by the firmware, not independent multimeter measurements. One PPT reading does not imply separate per-rail power sensors or wall power. |
 | Motherboard `hwmon` | Named channels and unknown electrical inputs | Fixed Nuvoton supply pins can be named from the driver’s pin mapping. `inN` rows without driver labels or explicit mappings are not identified PSU rails; a voltage divider can make their raw value different from the rail voltage. |
 | PMBus and batteries | Direct readings, or conservative `V × A` estimates where appropriate | PMBus estimates pair unique, explicitly matching instantaneous channels on the same chip/page only. Battery power is a rate magnitude; the reported battery status gives direction. USB-C UCSI values are negotiated, not actual draw. |
 
 System power has its own group in **Electrical** and **All sensors**. DRAM and integrated GPU power domains appear in **Memory** and **Graphics** respectively, even if Linux lists their counters under the CPU package.
 
-**Total GPU Power Draw** uses one primary reading per reporting GPU: `power1` input or driver average, a `hwmon` energy delta on energy-only devices, or NVIDIA `power.draw`. Duplicate PCI channels count once. **Total System Power Draw** uses a readable RAPL platform (PSys) meter when available. Otherwise **~** marks a CPU package + GPU estimate, not wall power. It excludes other loads such as drives, fans and PSU losses. Integrated GPU and package telemetry can overlap. No estimate is shown without both kinds of input; a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg track the combined readings, not the individual devices’ peaks.
+**Total GPU Power Draw** uses one primary reading per reporting GPU: `power1` input or driver average, a `hwmon` energy delta on energy-only devices, or NVIDIA `power.draw`. Duplicate PCI channels count once. **Total System Power Draw** uses a readable RAPL platform (PSys) meter when available. An [ACPI power meter](https://docs.kernel.org/hwmon/acpi_power_meter.html) that isn't marked as a battery appears under **System** with its own reading. The meter can cover only part of a machine, so it is not labeled as wall power or added to other readings. Without either reading, **~** marks a CPU package + GPU estimate, not wall power. It excludes other loads such as drives, fans and PSU losses. Integrated GPU and package telemetry can overlap. No estimate is shown without both kinds of input; a missing sample makes the affected sum unavailable, not zero. Min, Max and Avg track the combined readings, not the individual devices’ peaks.
 
 This version does not open raw MSR devices or EC registers. Measurements without a usable direct reading or fallback show as unavailable rather than zero. Actual wall power, PSU rail power, and per-rail GPU watts require dedicated exposed telemetry; the plugin does not infer them from TDP, utilization, or unrelated rails.
 

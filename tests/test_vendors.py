@@ -71,6 +71,42 @@ class Vendors(unittest.TestCase):
         self.assertEqual([r["value"] for g in self.read().values() if g["kind"] == "cpu"
                           for r in g["sensors"] if r["kind"] == "temperature"], [51])
 
+    def test_server_graphics_identifies_matrox_without_claiming_sensors(self):
+        slot = "0000:0a:00.0"
+        (self.pci(slot, "0x102b", "0x030000") / "device").write_text("0x0534")
+        gpu = self.read()["gpu:" + slot]
+        self.assertEqual(gpu["label"], "Matrox G200eR2")
+        self.assertEqual([(r["kind"], r["value"]) for r in gpu["sensors"]], [("availability", None)])
+
+    def test_nvidia_extra_draw_is_optional_and_bound_to_pci_domain(self):
+        c = Collector(self.sys)
+        primary = ("00000000:42:00.0, NVIDIA GTX, N/A, 120, 29, 7, 0, 200, 405, 30, 40, 4096\n"
+                   "00000001:42:00.0, NVIDIA GTX, 0, 120, 31, 7, 0, 200, 405, 30, 40, 4096\n")
+        c.nvidia_query = lambda: primary
+        c.nvidia_power_query = lambda: "0001:42:00.0, 40, 30\n0000:42:00.0, 12.25, 10.5\n"
+
+        def draw():
+            one, two = c.snapshot()["groups"]
+            self.assertEqual(next(r["value"] for r in two["sensors"] if r["label"] == "GPU power"), 0)
+            return {r["label"]: r for r in one["sensors"]}
+
+        rows = draw()
+        self.assertEqual(rows["GPU power"]["source"], "nvidia-smi/power.draw.instant")
+        self.assertEqual(rows["Total GPU Power Draw"]["value"], 12.25)
+        self.assertEqual(rows["GPU power limit"]["value"], 120)
+        c.nvidia_power_query = lambda: "00000000:42:00.0, N/A, 10.5"
+        rows = draw()
+        self.assertEqual(rows["GPU power"]["method"], "driver_avg")
+        self.assertEqual(rows["Total GPU Power Draw"]["value"], 10.5)
+        c.nvidia_power_query = lambda: "0000:42:00.0, 1, 2\n" * 2
+        self.assertIsNone(draw()["Total GPU Power Draw"]["value"])
+        c.nvidia_power_query = lambda: self.fail("retry too soon")
+        self.assertIsNone(draw()["GPU power"]["value"])
+        c.next_power_probe = 0
+        c.nvidia_query = lambda: primary.replace("N/A", "23")
+        c.nvidia_power_query = lambda: self.fail("already has power")
+        self.assertEqual(draw()["GPU power"]["value"], 23)
+
     def test_nvidia_pci_identity_units_and_no_double_counting(self):
         d = self.pci("0000:0a:00.0")
         self.pci("0001:0a:00.0")

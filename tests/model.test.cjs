@@ -18,6 +18,21 @@ function data(value, options = {}) {
 const empty = Object.create(null);
 const plain = (obj) => JSON.parse(JSON.stringify(obj));
 
+test("missing power and inventory have source-specific explanations", () => {
+  const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"));
+  for (const [status, source, method, key] of [
+    ["unavailable", "nvidia-smi/power.draw", "reading", "nvidia_draw"],
+    ["unavailable", "PCI 0000:0a:00.0", "reading", "no_gpu_sensors"],
+    ["unavailable", "hwmon / thermal", "reading", "no_board_sensors"],
+    ["unavailable", "GPU × 1", "sum", "incomplete_gpu"],
+    ["sleeping", "PCI 0000:0a:00.0", "reading", "sleeping"],
+    ["sampler_unavailable", "omarchy-hwinfo-rapl", "rapl_service", "sampler_unavailable"],
+  ]) {
+    assert.equal(model.statusKey(status, source, method), key);
+    assert.ok(strings["status." + key]);
+  }
+});
+
 test("validate protocol, duplicate IDs and unknown channel types", () => {
   assert.equal(model.snapshot("{"), null);
   assert.equal(model.snapshot(" ".repeat(1048577)), null);

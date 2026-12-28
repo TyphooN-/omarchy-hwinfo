@@ -64,6 +64,9 @@ class InstallTest(unittest.TestCase):
             case "$*" in
                 '-- /usr/bin/pacman -U -- '*)
                     [[ -f $5 ]]; touch -- "$HOME/package-installed"; printf 'package installed\\n' >> "$HOME/calls";;
+                '-- /usr/bin/systemctl enable --now omarchy-hwinfo-rapl.timer')
+                    [[ -e "$HOME/package-installed" && ! -e "$HOME/timer-fails" ]]
+                    touch -- "$HOME/timer-active"; printf 'sampler activated\\n' >> "$HOME/calls";;
                 '-- /usr/bin/systemctl enable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer')
                     [[ -e "$HOME/package-installed" && ! -e "$HOME/timer-fails" ]]
                     touch -- "$HOME/timer-active"; printf 'timer activated\\n' >> "$HOME/calls";;
@@ -80,6 +83,17 @@ class InstallTest(unittest.TestCase):
                 *) exit 92;;
             esac
         ''')
+
+    def test_sampler_only_needs_no_omarchy_session_or_memory_timer(self):
+        self.stub_system_install()
+        self.stub("omarchy", "exit 96")
+        self.stub("omarchy-shell", "exit 96")
+        result = self.run_installer("--sampler-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.plugin.exists())
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["package installed", "sampler activated"])
+        (self.home / "timer-fails").touch()
+        self.assertNotEqual(self.run_installer("--sampler-only").returncode, 0)
 
     def test_widget_only_install_enables_once_without_administrator(self):
         result = self.run_installer("--widget-only")

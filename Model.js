@@ -227,6 +227,14 @@ function matchesDevice(group, view) {
   return true
 }
 
+function statusKey(status, source, method) {
+  if (status !== "unavailable") return status
+  if (source === "nvidia-smi/power.draw") return "nvidia_draw"
+  if (source.indexOf("PCI ") === 0) return "no_gpu_sensors"
+  if (source === "hwmon / thermal") return "no_board_sensors"
+  return method === "sum" ? "incomplete_gpu" : status
+}
+
 function table(data, stats, collapsed, view, stale) {
   var rows = []
   if (!data) return rows
