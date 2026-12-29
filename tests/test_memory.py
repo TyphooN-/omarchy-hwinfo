@@ -39,6 +39,20 @@ def crc(data, start, end, at):
     struct.pack_into("<H", data, at, binascii.crc_hqx(bytes(data[start:end]), 0))
 
 
+def spd_ddr1():
+    data = bytearray(256)
+    data[:3] = bytes((128, 8, 7))
+    data[8:10] = bytes((4, 0x60))  # SSTL 2.5 V, 6 ns at CL 2.5
+    data[18], data[23], data[25] = 0x0e, 0x75, 0xa0  # CL 2 at 7.5 ns and 1.5 at 10 ns
+    data[27:31] = bytes((60, 41, 61, 40))  # tRP 15, tRRD 10.25, tRCD 15.25, tRAS 40 ns
+    data[41:43] = bytes((60, 75))
+    data[62] = 0x10
+    data[63] = sum(data[:63]) & 255
+    data[64:66] = b"\x7f\x98"  # literal JEP106 continuation and Kingston code
+    data[73:91] = b"EX-DDR1".ljust(18)
+    return data
+
+
 def spd_ddr4():
     data = bytearray(512)
     data[:4] = b"\x23\x11\x0c\x02"      # 384 bytes used, DDR4 UDIMM
@@ -125,8 +139,98 @@ class ActiveTimingsTest(unittest.TestCase):
                                           "modules": modules, "scrambling": scrambling, **extra}))
         return controller_memory(self.sysfs, self.cache, 100_000, self.modules)
 
-    def test_matching_channels_share_one_set_of_decoded_timings(self):
+    def test_xeon_ddr3_population_sockets_and_layout(self):
+        self.modules = [{"type": "DDR3", "configuredMts": 1333}]
+        def row(bus, device):
+            return {"bus": bus, "device": device, "registers": [0xc1d329, 0x8a945355, 0x568a28]}
+        for bus, dev in [("7f", "10"), ("ff", "10")]:
+            self.device(f"0000:{bus}:{dev}.0", "0x0eb0")
+            self.device(f"0000:{bus}:0f.2", "0x0eaa")
+        self.device("0000:ff:1e.0", "0x0ef0")
+        self.device("0000:ff:1d.2", "0x0e6a")
+        a, b, c = row(127, "0eb0"), row(255, "0eb0"), row(255, "0ef0")
+        dimms = [slots("0eaa", 4, bus=127), slots("0eaa", 4), slots("0e6a", 4)]
+        def sample(*rows):
+            return self.read(*rows, modules=dimms, scrambling=())
+        report = sample(a, b, c)
+        self.assertEqual(report["status"], "")
+        self.assertEqual((report["source"], report["type"]), ("xeon_ddr3", "DDR3"))
+        active, = report["sets"]
+        self.assertEqual(active["channels"], ["7f A", "ff A", "ff C"])
+        self.assertEqual(active["timings"], {"CL": 9, "tRCD": 9, "tRP": 9, "tRAS": 24, "tCWL": 7,
+                     "CR": 2, "tWR": 10, "tRTP": 5, "tWTR": 5, "tRRD": 5, "tFAW": 20, "tCKE": 3,
+                     "tRFC": 173, "tREFI": 5200, "tPRPDEN": 2, "tWRRDSR": 16})
+        self.assertEqual((active["chips"], active["below"], report["grade"], report["scrambling"]), ({}, {}, None, None))
+        # A two-HA part can expose all four functions per controller.
+        # An empty upper channel must not relabel the second pair E/F.
+        self.device("0000:ff:10.4", "0x0eb4")
+        self.device("0000:ff:0f.4", "0x0eac")
+        dimms.append(slots("0eac"))
+        self.assertEqual(sample(a, b, c, row(255, "0eb4"))["sets"][0]["channels"], ["7f A", "ff A", "ff C"])
+        dimms[2] = slots("0e6a")
+        self.assertEqual(sample(a, b, c)["sets"][0]["channels"], ["7f A", "ff A"])
+        for words in ([0, 0, 0], [0xffffffff]*3, [0xc1d329, 0x4a145355, 0x569450]):
+            self.assertEqual(sample({**b, "registers": words})["status"], "undecoded")
+        for bad in (channel("6fb0"), row(255, "3cb0"), row(63, "0eb0"), {**b, "registers": [1, 2]}):
+            self.assertEqual(sample(bad)["status"], "sampler_unavailable")
+        self.assertFalse(self.read(b, scrambling=())["sets"])
+        self.assertFalse(self.read(b, modules=dimms)["sets"])
+
+    def test_xeon_ddr3_extended_dclks_by_generation_and_function(self):
+        # Synthetic TCDBP through TCMRS. Stale RD→WR fields deliberately disagree.
+        raw = [0xc1d329, 0x8a945355, 0x578ff8d1, 0x6532126a, 0x983f, 0x5a568a28,
+               0x61007200, 0x4080, 0xfa70008, 0x25, 4]
+        expected = {"CL": 9, "tRCD": 9, "tRP": 9, "tRAS": 24, "CR": 2, "tCWL": 9,
+                    "tRFC": 173, "tREFI": 5200, "tWR": 10, "tRTP": 5, "tWTR": 5, "tRRD": 5,
+                    "tFAW": 20, "tCKE": 3, "tPRPDEN": 2, "tCCD": 6, "tRDRDDR": 6, "tRDRDDD": 7,
+                    "tWRWRDR": 8, "tWRWRDD": 9, "tWRRDSR": 16, "tWRRDDR": 15, "tWRRDDD": 8,
+                    "tXP": 3, "tXPDLL": 10, "tCS_OE": 6, "tODT_OE": 5, "OREFNI": 63,
+                    "tREFIx9": 46080, "tMOD": 12, "tZQoper": 256, "tXS": 180, "tXSDLL": 512}
+        extra = {"tZQCS": 64, "tZQCSperiod": 85196800, "tSTAB": 4007, "tMRD_RDIMM": 8, "tCKOFF": 5, "tMRD": 4}
+        for addr, dev in [("10.0", "0eb0"), ("0f.2", "0eaa"), ("1e.0", "0ef0"), ("1d.2", "0e6a")]:
+            self.device("0000:ff:" + addr, "0x" + dev)
+
+        def sample(words, dev="0eb0", slot="0eaa"):
+            return self.read({"bus": 255, "device": dev, "registers": words}, modules=[slots(slot, 4)], scrambling=())
+
+        self.assertEqual(sample(raw)["status"], "")
+        self.assertEqual(sample(raw)["sets"][0]["timings"], expected | extra)
+        self.assertEqual(sample(raw[:7], "0ef0", "0e6a")["sets"][0]["timings"], expected)
+        self.assertEqual(sample(raw, "0ef0", "0e6a")["status"], "sampler_unavailable")
+        self.assertEqual(sample(raw, slot="0eab")["status"], "sampler_unavailable")
+        for bad in (raw[:-1], raw[:7], channel("6fb0")["registers"]):
+            self.assertEqual(sample(bad)["status"], "sampler_unavailable")
+        for index, value in [(2, 0xffffffff), (0, 0xc1e529), (3, 0xffffffff)]:
+            self.assertEqual(sample(raw[:index] + [value] + raw[index+1:])["status"], "undecoded")
+        self.sysfs = self.sysfs.parent / "sandy"
+        self.device("0000:ff:10.4", "0x3cb4")
+        self.device("0000:ff:0f.2", "0x3caa")
+        raw[3], raw[5] = 0x6532176a, 0x5a569450
+        del expected["tPRPDEN"]
+        expected.update(tCWL=6, tWRRDDR=7, tRDWRSR=11, tRDWRDR=9, tRDWRDD=10)
+        active, = sample(raw, "3cb4", "3caa")["sets"]
+        self.assertEqual(active["channels"], ["A"])
+        self.assertEqual(active["timings"], expected | extra)
+
+    def test_ddr4_rejects_foreign_snapshot(self):
         self.device()
+        self.device("0000:ff:13.2", "0x6faa")
+        self.assertEqual(self.read(channel("6fb0"), modules=[slots("6faa", 8)])["status"], "")
+        for rows, dimms in [([channel("6fb0", bus=127)], []), ([channel("6fd0")], []),
+                            ([channel("6fb0")], [slots("6fab", 8)])]:
+            self.assertEqual(self.read(*rows, modules=dimms)["status"], "sampler_unavailable")
+
+    def ddr4_devices(self):
+        for bus in ("7f", "ff"):
+            for dev, prefix, functions, ids in [("14", "6fb", "01", "01"), ("15", "6fb", "01", "45"),
+                                                ("17", "6fd", "01", "01"), ("18", "6fd", "01", "45"),
+                                                ("13", "6fa", "2345", "abcd"),
+                                                ("16", "6f6", "2345", "abcd")]:
+                for fn, suffix in zip(functions, ids):
+                    self.device(f"0000:{bus}:{dev}.{fn}", "0x" + prefix + suffix)
+
+    def test_matching_channels_share_one_set_of_decoded_timings(self):
+        self.ddr4_devices()
         result = self.read(*map(channel, ("6fb0", "6fb1", "6fd0", "6fd1")),
                            modules=[slots(device, 8, 8) for device in ("6faa", "6fab", "6f6a", "6f6b")])
         self.assertEqual({k: result[k] for k in ("status", "undecoded", "grade", "scrambling")},
@@ -139,7 +243,7 @@ class ActiveTimingsTest(unittest.TestCase):
         self.assertEqual(active["below"], {"tRRD": 5, "tFAW": 27})
 
     def test_different_channels_and_sockets_stay_apart(self):
-        self.device()
+        self.ddr4_devices()
         result = self.read(channel("6fb0"), channel("6fb4", tRDWRDD=15), scrambling=(7, 0))
         self.assertEqual([s["channels"] for s in result["sets"]], [["A"], ["C"]])
         self.assertEqual([s["timings"]["tRDWRDD"] for s in result["sets"]], [14, 15])
@@ -152,7 +256,7 @@ class ActiveTimingsTest(unittest.TestCase):
         self.assertEqual([s["channels"] for s in result["sets"]], [["A", "B", "C", "D", "E", "H"]])
 
     def test_chip_width_of_each_channel_decides_its_activation_minimums(self):
-        self.device()
+        self.ddr4_devices()
         self.modules = [{"type": "DDR4", "configuredMts": 2400}]
         x16 = {"tRRD": 7, "tRRD_L": 8, "tFAW": 36}
         for widths, expected in [
@@ -171,7 +275,7 @@ class ActiveTimingsTest(unittest.TestCase):
                          [(["A", "C"], {}), (["B"], {"tFAW": 26})])
 
     def test_registers_that_contradict_each_other_are_not_timings(self):
-        self.device()
+        self.ddr4_devices()
         broken = [channel("6fb0", CL=15), channel("6fb1", tREFI=999), channel("6fd0", tRFC=99),
                   {**channel("6fd1"), "registers": [0xffffffff] * 11}]
         result = self.read(*broken, channel("6fb4", CL=17, mode=0b101 << 9 | 0b110 << 4 | 1 << 2))
@@ -296,6 +400,224 @@ class MemoryInventoryTest(unittest.TestCase):
                 controller = result.pop("controller")
                 self.assertEqual((controller["status"], controller["sets"]), ("unsupported", []))
                 self.assertEqual(result, {"firmware": False, "modules": [], "spd": [], "spdUnreadable": 0})
+
+    def test_ddr1_spd_clock_points_and_firmware_labels(self):
+        data = spd_ddr1()
+        self.add_spd("1-0050", data, "eeprom")
+        self.add_spd("1-0051", data, "at24", "spd")
+        self.add_spd("1-0052", data, "at24", "24c02")
+        data[30] ^= 1
+        self.add_spd("1-0053", data, "eeprom")
+        self.add_spd("1-0054", data[:128], "at24", "spd")
+        props = properties({i: {"SIZE": 512 << 20, "TYPE": kind, "CONFIGURED_SPEED_MTS": 333,
+                               "CONFIGURED_VOLTAGE": "2.5"} for i, kind in enumerate(("DDR", "DDR1"))})
+        memory = self.memory(self.fake_udevadm(props))
+        self.assertEqual([(m["type"], m["configuredMts"], m["configuredMv"]) for m in memory["modules"]],
+                         [("DDR", 333, 2500), ("DDR1", 333, 2500)])
+        self.assertEqual(memory["controller"]["sets"], [])
+        self.assertEqual(memory["spdUnreadable"], 2)
+        rows = [{"kind": "jedec", "number": 0, "rate": rate, "cycles": cycles, "mv": 2500,
+                 "secondary": {"tRC": rc, "tRFC": rfc, "tRRD": 2}} for rate, cycles, rc, rfc in (
+                     (333, [2.5, 3, 3, 7], 10, 13), (267, [2, 3, 2, 6], 8, 10), (200, [1.5, 2, 2, 4], 6, 8))]
+        self.assertEqual(memory["spd"], [{"address": address, "type": "DDR1", "manufacturer": "Kingston",
+                                         "part": "EX-DDR1", "profiles": rows} for address in ("1-0050", "1-0051")])
+        self.assertIs(type(memory["spd"][0]["profiles"][1]["cycles"][0]), int)
+
+    def test_ddr1_spd_reserved_values_and_sparse_cas(self):
+        def save(address, changes):
+            d = spd_ddr1()
+            for pos, value in changes.items():
+                d[pos] = value
+            d[63] = sum(d[:63]) & 255
+            self.add_spd(address, d, "eeprom")
+
+        save("1-0050", {18: 0x0a, 62: 0, 65: 0x18})  # no CL 2, rev 0 has no tRC/tRFC, bad ID parity
+        save("1-0051", {23: 0x7a, 41: 255, 42: 255})  # no DDR2 fraction codes
+        save("1-0052", {18: 0x60, 9: 0x50, 23: 0x67, 41: 254, 62: 0x11})
+        save("1-0053", {18: 1, 9: 0xa0, 28: 3, 41: 0, 42: 0})
+        save("1-0054", {25: 0xff})
+        save("1-0055", {62: 0x20})  # unknown encoding even with a valid checksum
+        save("1-0056", {9: 0x30, 18: 0x40})
+        save("1-0057", {9: 0xf9, 18: 1})
+        invalid = [(8, 5), (9, 0), (9, 0x5a), (9, 0x06), (18, 0), (18, 0x8e), (27, 3), (29, 0), (30, 0)]
+        for bus, (pos, value) in enumerate(invalid, 2):
+            save(f"{bus}-0050", {pos: value})
+        memory = self.memory()
+        self.assertEqual(memory["spdUnreadable"], 1)
+        rows = {s["address"]: s["profiles"] for s in memory["spd"]}
+        self.assertEqual(memory["spd"][0]["manufacturer"], "")
+        for address in ("1-0050", "1-0051"):
+            self.assertEqual([(p["cycles"][0], p["rate"]) for p in rows[address]], [(2.5, 333), (1.5, 200)])
+        self.assertEqual(rows["1-0050"][0]["secondary"], {"tRRD": 2})
+        self.assertEqual(rows["1-0051"][0]["secondary"], {"tRRD": 2, "tRFC": 43})
+        self.assertEqual(rows["1-0052"][0]["secondary"], {"tRC": 51, "tRFC": 15, "tRRD": 3})
+        self.assertEqual([(p["cycles"][0], p["rate"]) for p in rows["1-0052"]], [(4, 400), (3.5, 299)])
+        self.assertEqual(rows["1-0053"], [{"kind": "jedec", "number": 0, "rate": 200,
+                                           "cycles": [1, 2, 2, 4], "mv": 2500}])
+        self.assertEqual([p["cycles"][0] for p in rows["1-0054"]], [2.5, 2])
+        self.assertNotIn("1-0055", rows)
+        self.assertEqual((rows["1-0056"][0]["rate"], rows["1-0057"][0]["rate"]), (667, 126))
+        for bus in range(2, 2 + len(invalid)):
+            self.assertEqual(rows[f"{bus}-0050"], [], invalid[bus - 2])
+
+    def test_legacy_spd_requires_bound_driver_checksum_and_known_timebase(self):
+        d2 = bytearray(256)
+        d2[:3] = bytes([128, 8, 8])
+        d2[8], d2[9], d2[18], d2[27], d2[29], d2[30] = 5, 0x30, 0x30, 60, 60, 45
+        d2[63], d2[64] = sum(d2[:63]) & 255, 0xce
+        d2[73:77] = b"EX-2"
+        self.add_spd("2-0050", d2, "eeprom")
+        d2[30] ^= 1
+        self.add_spd("2-0051", d2, "at24", "spd")
+        d3 = bytearray(256)
+        d3[:3] = bytes([0x92, 0x11, 0x0b])
+        d3[6], d3[9], d3[10], d3[11], d3[12] = 2, 0x11, 1, 8, 12
+        d3[14], d3[16], d3[18], d3[20], d3[21], d3[22] = 32, 108, 108, 108, 1, 32
+        d3[117:119], d3[128:132] = b"\x80\x2c", b"EX-3"
+        def save(address, length):
+            struct.pack_into("<H", d3, 126, binascii.crc_hqx(d3[:length], 0))
+            self.add_spd(address, d3, "at24", "spd")
+        save("3-0050", 117)
+        d3[0], d3[11] = 0x12, 0
+        save("3-0051", 126)
+        d3[9] ^= 1
+        self.add_spd("3-0052", d3, "at24", "spd")
+        self.add_spd("3-0053", d3, "at24", "24c02")
+        memory = self.memory()
+        self.assertEqual(memory["spdUnreadable"], 2)
+        by_type = {s["part"]: s for s in memory["spd"] if s["profiles"]}
+        self.assertEqual(len(memory["spd"]), 3)
+        for part, kind, maker, rate, cycles, mv in [
+            ("EX-2", "DDR2", "Samsung", 667, [5, 5, 5, 15], 1800),
+            ("EX-3", "DDR3", "Micron", 1333, [9, 9, 9, 24], 1350),
+        ]:
+            s = by_type[part]
+            self.assertEqual((s["type"], s["manufacturer"]), (kind, maker))
+            self.assertEqual(s["profiles"], [{"kind": "jedec", "number": 0, "rate": rate,
+                                              "cycles": cycles, "mv": mv}])
+
+    def test_legacy_spd_secondary_and_profile_specific_xmp_timebase(self):
+        d = bytearray(256)
+        d[:3] = bytes((128, 8, 8))
+        d[8], d[9], d[18] = 5, 0x30, 0x30
+        d[27:31] = bytes((60, 30, 60, 45))
+        d[36:39] = bytes((60, 30, 30))
+        d[40:43] = bytes((0x17, 60, 2))  # tRC 60.25 ns, tRFC 258.5 ns
+        d[63] = sum(d[:63]) & 255
+        self.add_spd("2-0050", d, "eeprom")
+        d = bytearray(256)
+        d[:3] = bytes((0x12, 0x11, 11))
+        d[9:13] = bytes((0x11, 1, 8, 12))
+        d[14:24] = bytes((32, 0, 108, 120, 108, 60, 108, 0x11, 32, 140))
+        d[24:30] = bytes((0, 5, 60, 60, 0, 240))
+        d[38] = 20
+        d[176:185] = bytes((12, 74, 2, 0x13, 0, 0, 1, 8, 0x11))
+        d[220:232] = bytes((0x2d, 10, 90, 32, 0, 80, 90, 100, 120, 16, 240, 74))
+        d[234:241] = bytes((0, 5, 60, 60, 0, 200, 60))
+        d[249] = 3  # XMP 1.3 fine tRCD above the cycle boundary
+        crc(d, 0, 126, 126)
+        self.add_spd("3-0050", d, "at24", "spd")
+        d[184] = 0
+        self.add_spd("3-0051", d, "at24", "spd")
+        rows = {s["address"]: s["profiles"] for s in self.memory()["spd"]}
+        self.assertEqual(rows["2-0050"][0].get("secondary"), {
+            "tRC": 21, "tRFC": 87, "tRRD": 3, "tWR": 5, "tWTR": 3, "tRTP": 3})
+        xmp, base = rows["3-0050"]
+        self.assertEqual(rows["3-0051"], [base])
+        self.assertEqual(base["secondary"], {"tRC": 34, "tRFC": 107, "tRRD": 5, "tWR": 10,
+                                             "tWTR": 5, "tRTP": 5, "tFAW": 20})
+        self.assertEqual(xmp, {"kind": "xmp", "number": 2, "rate": 1600, "cycles": [9, 11, 9, 24], "mv": 1650,
+                               "secondary": {"tRC": 33, "tRFC": 128, "tCWL": 8, "tRRD": 6, "tWR": 12,
+                                             "tWTR": 6, "tRTP": 6, "tFAW": 20}})
+
+    def test_ddr4_spd_distinguishes_xmp_and_jedec_secondary(self):
+        d = spd_ddr4()
+        d[27], d[29] = 0x11, 110
+        struct.pack_into("<3H", d, 30, 2800, 2080, 1280)
+        d[36:46] = bytes((0, 168, 30, 40, 40, 0, 120, 0, 20, 60))
+        d[119] = 2
+        d[404], d[406] = 16, 14
+        struct.pack_into("<3H", d, 407, 2400, 1600, 960)
+        d[413:417] = bytes((0, 160, 30, 40))
+        d[425] = 3
+        crc(d, 0, 126, 126)
+        self.add_spd("4-0050", d)
+        d[17] = 1
+        crc(d, 0, 126, 126)
+        self.add_spd("4-0051", d)
+        rows = {s["address"]: s["profiles"] for s in self.memory()["spd"]}
+        self.assertEqual(rows["4-0051"], [])
+        xmp, base = rows["4-0050"]
+        self.assertEqual(xmp.get("secondary"), {"tRC": 54, "tRFC1": 480, "tRFC2": 320, "tRFC4": 192,
+                                                "tFAW": 32, "tRRD_S": 6, "tRRD_L": 9})
+        self.assertEqual(base.get("secondary"), {"tRC": 74, "tRFC1": 560, "tRFC2": 416, "tRFC4": 256,
+                                                 "tFAW": 34, "tRRD_S": 7, "tRRD_L": 8, "tCCD_L": 8,
+                                                 "tWR": 24, "tWTR_S": 4, "tWTR_L": 12})
+
+    def test_expo_profiles_have_their_own_crc_and_clock(self):
+        d = spd_ddr5()
+        d[832:838] = b"EXPO\x10\x33"
+        d[842] = 0x27
+        struct.pack_into("<18H", d, 846, 333, 10000, 12000, 12000, 26000, 38000, 30000, 280, 160, 130,
+                         5000, 5000, 10000, 9000, 12000, 9000, 3000, 8000)
+        d[882:922] = d[842:882]
+        struct.pack_into("<H", d, 886, 400)
+        crc(d, 832, 958, 958)
+        self.add_spd("5-0050", d, "spd5118")
+        d[919] ^= 1
+        self.add_spd("5-0051", d, "spd5118")
+        d[836] = 0x20
+        crc(d, 832, 958, 958)
+        self.add_spd("5-0052", d, "spd5118")
+        rows = {s["address"]: s["profiles"] for s in self.memory()["spd"]}
+        self.assertEqual([p["kind"] for p in rows["5-0050"]], ["expo", "expo", "jedec"])
+        first, second, base = rows["5-0050"]
+        self.assertEqual(first, {"kind": "expo", "number": 1, "rate": 6000, "cycles": [30, 36, 36, 78], "mv": 1350,
+                                 "secondary": {"tRC": 114, "tWR": 90, "tRFC1": 840, "tRFC2": 480, "tRFCsb": 390,
+                                               "tRRD_L": 15, "tCCD_L": 15, "tCCD_L_WR": 30, "tCCD_L_WR2": 27,
+                                               "tFAW": 36, "tCCD_L_WTR": 27, "tCCD_S_WTR": 9, "tRTP": 24}})
+        self.assertEqual((second["number"], second["rate"], second["secondary"]["tRFC1"]), (2, 5000, 700))
+        self.assertEqual(rows["5-0051"], [base])
+        self.assertEqual(rows["5-0052"], [base])
+
+    def test_ddr5_spd_minimum_clocks_refresh_units_and_xmp_crc(self):
+        d = spd_ddr5()
+        d[1] = 0x12
+        struct.pack_into("<6H", d, 38, 48000, 30000, 295, 160, 130, 90)
+        for i, ps, floor in [(70, 5000, 8), (82, 10666, 32), (91, 7500, 12), (94, 2500, 4)]:
+            struct.pack_into("<HB", d, i, ps, floor)
+        crc(d, 0, 510, 510)
+        d[640:644] = bytes((12, 74, 0x30, 1))
+        crc(d, 640, 702, 702)
+        d[705] = 0x27
+        struct.pack_into("<2H", d, 709, 333, 32)
+        struct.pack_into("<10H", d, 717, 10000, 12000, 12000, 26000, 38000, 30000, 280, 160, 130, 5000)
+        d[737] = 8
+        struct.pack_into("<HB", d, 756, 10666, 36)
+        d[764] = 2
+        crc(d, 704, 766, 766)
+        self.add_spd("5-0050", d, "spd5118")
+        for address, index in [("5-0051", 645), ("5-0052", 720), ("5-0053", 70)]:
+            bad = d.copy()
+            bad[index] ^= 1
+            self.add_spd(address, bad, "spd5118")
+        d[1], d[4] = 0x11, 0x44
+        crc(d, 0, 510, 510)
+        self.add_spd("5-0054", d, "spd5118")
+        memory = self.memory()
+        self.assertEqual(memory["spdUnreadable"], 1)
+        rows = {s["address"]: s["profiles"] for s in memory["spd"]}
+        self.assertEqual(len(rows["5-0050"]), 2)
+        xmp, base = rows["5-0050"]
+        self.assertEqual(rows["5-0051"], [base])
+        self.assertEqual(rows["5-0052"], [base])
+        self.assertEqual(base["secondary"], {"tRC": 116, "tWR": 72, "tRFC1": 708, "tRFC2": 384, "tRFCsb": 312,
+                                             "tRRD_L": 12, "tFAW": 32, "tRTP": 18, "tCCD_M": 6})
+        self.assertEqual(xmp, {"kind": "xmp", "number": 1, "rate": 6000, "cycles": [30, 36, 36, 78], "mv": 1350,
+                               "secondary": {"tRC": 114, "tWR": 90, "tRFC1": 840, "tRFC2": 480, "tRFCsb": 390,
+                                             "tRRD_L": 15, "tFAW": 36, "CR": 2}})
+        self.assertNotIn("tCCD_M", rows["5-0054"][1]["secondary"])
+        self.assertEqual(rows["5-0054"][1]["secondary"]["tRFC1_dlr"], 216)
 
     def test_bound_ddr4_spd_reports_jedec_and_xmp_profiles(self):
         self.add_spd("3-0050", spd_ddr4())

@@ -2,6 +2,7 @@
  * Every access is printed, so the tests can prove which registers were touched.
  */
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,9 @@
 
 static ssize_t fixture_pread(int fd, void *buffer, size_t size, off_t offset);
 static int fixture_fstatfs(int fd, struct statfs *fs);
+static int fixture_cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c, unsigned *d);
 
+#define __get_cpuid fixture_cpuid
 #define pread fixture_pread
 #define fstatfs fixture_fstatfs
 #define main memory_service_main
@@ -20,6 +23,20 @@ static int fixture_fstatfs(int fd, struct statfs *fs);
 #undef main
 #undef fstatfs
 #undef pread
+#undef __get_cpuid
+
+/* Never consult the machine running this fixture. */
+static int fixture_cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c, unsigned *d)
+{
+    const char *signature = getenv("FIXTURE_CPUID");
+    if (!signature || leaf > 1)
+        return 0;
+    *a = leaf ? (unsigned)strtoul(signature, NULL, 16) : 1;
+    *b = getenv("FIXTURE_FOREIGN_CPU") ? 0 : 0x68747541;
+    *c = 0x444d4163;
+    *d = 0x69746e65;
+    return 1;
+}
 
 static ssize_t fixture_pread(int fd, void *buffer, size_t size, off_t offset)
 {

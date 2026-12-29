@@ -2,6 +2,11 @@
 Description=Refresh the memory controller timings for Omarchy Hardware Sensors
 ConditionPathExists=|/sys/bus/pci/devices/0000:7f:14.0
 ConditionPathExists=|/sys/bus/pci/devices/0000:ff:14.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:3f:10.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:7f:10.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:bf:10.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:ff:10.0
+ConditionPathExists=|/sys/bus/pci/devices/0000:00:18.2
 
 [Timer]
 OnActiveSec=1s

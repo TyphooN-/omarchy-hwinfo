@@ -50,25 +50,52 @@ KINDS = {
 }
 ORDER = {key: i for i, key in enumerate(("power", "voltage", "current", "vid", "limit",
                                           "temperature", "cpu_clock", "fan", "clock", "percent", "availability"))}
-GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other"))}
+GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other", "bmc"))}
 CPU_DRIVERS = {"coretemp", "k8temp", "k10temp", "zenpower", "zenpower3", "amd_energy", "fam15h_power",
                "sbrmi", "sbtsi", "sbtsi_temp", "amd_hsmp", "via_cputemp", "intel_peci", "peci_cputemp",
                "peci_cpu", "power_meter_cpu"}
-BOARD_PREFIXES = ("nct", "it86", "it87", "it88", "it89", "w83", "wpc", "f718", "f753", "sch56", "sch31",
-                  "smsc", "dme17", "asus", "gigabyte", "asrock", "msi", "biostar", "evga", "supermicro",
-                  "dell_smm", "dell_ddv", "dell_wmi", "thinkpad", "thinkstation", "lenovo", "ideapad",
-                  "hp_wmi", "hp_smm", "hp_omen", "omen", "apple_smc", "applesmc", "macsmc", "framework",
-                  "cros_ec", "acer_wmi", "fujitsu", "fsc", "scylla", "intel_pch", "pch_", "ipmisensor",
-                  "ipmi_", "via686", "sis5595", "abit")
+# Match complete hwmon names, not vendor prefixes: coolers, PSUs and graphics
+# cards can carry the very same branding as the motherboard.
+BOARD_DRIVERS = frozenset("""
+asus asusec asus_ec_sensors asus_wmi asus_wmi_sensors asus_atk0110 atk0110 asb100 as99127f
+asrock gigabyte_wmi msi_ec msi_wmi_platform abituguru abituguru3
+dell_smm dell_smm_hwmon dell_ddv dell_wmi dell_wmi_ddv alienware_wmi supermicro
+ipmisensor ipmisensors ipmi_sensor ipmi_sensors
+it87 it87952 nct6106 nct6116 nct6126 nct6683 nct6686 nct6687 nct6694 nct6775 nct6776 nct6779
+nct6791 nct6792 nct6793 nct6795 nct6796 nct6797 nct6798 nct6799 nct7904
+w83627hf w83627thf w83697hf w83637hf w83687thf w83627ehf w83627dhg w83627uhg w83667hg
+w83781d w83782d w83783s w83791d w83792d w83793 w83795 w83795g w83795adg
+f71805f f71872f f71808e f71808a f71858fg f71862fg f71868a f71869 f71869a f71882fg
+f71889fg f71889ed f71889a f8000 f81768d f81865f f81866a
+smsc47b397 smsc47m1 smsc47m2 smsc47m192 dme1737 sch5027 sch5127 sch311x sch5627 sch5636 theseus
+pc87360 pc87363 pc87364 pc87365 pc87366 pc87427 via686a vt1211 vt8231 sis5595 intel_pch intel5500
+fscpos fscher fscscy fschrc fschmd fschds fscsyl scylla ftsteutates fujitsu
+acer acer_wmi hp hp_wmi hp_wmi_sensors hp_smm hp_omen omen thinkpad thinkstation ideapad
+lenovo lenovo_ec lenovo_ec_sensors lenovo_wmi_other apple_smc applesmc macsmc framework cros_ec cros_ec_hwmon
+""".split())
+# These monitors can also live on expansion cards or external adapters.
+SHARED_MONITORS = frozenset("""
+lm78 lm79 lm80 lm81 lm85 lm85b lm85c lm87 lm93 lm94 lm96000 lm96080 ds1780
+adm1024 adm1025 adm1026 adm1027 adm1029 adm1030 adm1031 adm9240 asc7621 asc7621a
+adt7462 adt7463 adt7468 adt7470 adt7473 adt7475 adt7476 adt7490 emc6d100 emc6d101 emc6d102 emc6d103 emc6d103s
+gl518sm gl520sm nct7363 nct7802 w83l786ng f75373 f75375 f75387
+""".split())
+# Linux PMBus families, not product names: e.g. raa229004 binds to isl68137.
+VRM_DRIVERS = frozenset("""
+ir35221 ir38064 xdpe12284 xdpe152c4 isl68137 mp2856 mp2975 mp2888 mp2891 tps53679
+""".split())
+BOARD_DIMM_TEMP = re.compile(r"(?:(?:PECI|PCH) DIMM [0-3]|PCH_DIM[0-3]_TEMP)")
 CPU_THERMAL = re.compile(r"(?:x86_pkg_temp|cpu[0-9]*_(?:(?:big|little)_)?therm(?:al)?[0-9]*|cpu_temp[0-9]*|cpuss_[0-9]+_therm|soc_therm(?:al)?[0-9]*|bigcore_thermal|littlecore_thermal)")
 BOARD_THERMAL = re.compile(r"(?:acpitz|pch_[a-z0-9_]+|board_thermal|motherboard|motherboard_thermal|system_thermal)")
 CPU_LABEL = re.compile(r"(?:cpu[0-9]*(?:[ _-]+(?:core|vcore|soc|package|vccsa|vccio|sa|vddcr|die|temp|temperature|power|voltage|current))?|vcore|vddcr[ _-]cpu)(?:[ _-]+(?:voltage|current|power|temp|temperature))?", re.ASCII | re.IGNORECASE)
+CPU_RAIL = re.compile(r"cpu[ _-]+(?:1p8|vddp|vddio|vtt(?: 1\.2v)?|vdda 2\.5v)(?: voltage)?", re.ASCII | re.IGNORECASE)
+RAW_PIN = re.compile(r"(?:(?:vin|in)[ _-]?|voltage #)[0-9]{1,3}", re.ASCII | re.IGNORECASE)
 GPU_DRIVERS = {"amdgpu", "radeon", "nouveau", "i915", "xe", "nvidia", "nvidia_gpu", "panfrost", "panthor",
                "mali", "lima", "msm_gpu", "adreno", "v3d", "vc4", "asahi", "gpu_thermal"}
 GPU_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel", "0x1a03": "ASPEED",
                "0x102b": "Matrox", "0x15ad": "VMware", "0x1af4": "Virtio", "0x1234": "QEMU"}
 DIMM_TEMP_DRIVERS = {"jc42", "spd5118"}
-DRAM_LABEL = re.compile(r"(?:dram|dimm(?:s|[0-9]{1,3})?|ddr[2-5]?)(?=$|[\s_:/-])", re.ASCII | re.IGNORECASE)
+DRAM_LABEL = re.compile(r"(?:dram|vdimm|dimm(?:s|[0-9]{1,3})?|ddr[1-5]?)(?=$|[\s_:/-])", re.ASCII | re.IGNORECASE)
 # These NCT6779/679x channels are fixed chip pins with driver-side scaling.
 # Other pins may have motherboard-specific routing and resistor dividers.
 # https://codebrowser.dev/linux/linux/drivers/hwmon/nct6775-core.c.html
@@ -128,30 +155,34 @@ def boot_ms():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
 
 
-def service_record(path, now_ms, fields, max_age_ms=8_000):
-    """Read one bounded, fresh record from the service-owned runtime directory."""
-    def unique_keys(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("duplicate service record key")
-        return obj
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate record key")
+    return obj
 
+
+def service_record(path, now_ms, fields, max_age_ms=8_000, *, private=False):
+    """Bound the read and bind it to the checked directory, owner and clock."""
+    limit = 65_536 if private else RAPL_CACHE_LIMIT
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
         parent = os.open(path.parent, flags | os.O_DIRECTORY)
         try:
             directory = os.fstat(parent)
-            if directory.st_mode & 0o022:
+            if directory.st_mode & 0o022 or (private and (directory.st_uid != os.geteuid()
+                                                          or stat.S_IMODE(directory.st_mode) != 0o700)):
                 return None
             with os.fdopen(os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent), "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != directory.st_uid
-                        or info.st_mode & 0o022 or info.st_size > RAPL_CACHE_LIMIT):
+                        or info.st_mode & 0o022 or info.st_size > limit
+                        or (private and stat.S_IMODE(info.st_mode) != 0o600)):
                     return None
-                data = handle.read(RAPL_CACHE_LIMIT + 1)
+                data = handle.read(limit + 1)
         finally:
             os.close(parent)
-        if len(data) > RAPL_CACHE_LIMIT:
+        if len(data) > limit:
             return None
         record = json.loads(data.decode("ascii"), object_pairs_hook=unique_keys)
     except (OSError, ValueError, RecursionError):
@@ -392,28 +423,155 @@ def firmware_memory(properties):
     return available, modules
 
 
-def spd_timings(kind, number, tck, times, mv, allowed_cas=None, nominal=()):
+def spd_timings(kind, number, tck, times, mv, allowed_cas=None, nominal=(), max_period=2500, secondary_ps=None):
     # Rates are 2 / tCK; snap only nominal rates within one SPD fine tick.
-    if not 125 <= tck <= 2500 or not all(0 < x <= 200000 for x in times):
+    if not 125 <= tck <= max_period or not all(0 < x <= 200000 for x in times):
         return None
     standard = next((r for r in nominal if abs(2_000_000 - r * tck) <= r), None)
-    rate = standard or round(2_000_000 / tck)
+    rate = standard or (2_000_000 + tck // 2) // tck
     # At a nominal speed, use its period rather than flooring a quantized
     # tCK (e.g. 833 ps for DDR4-2400). Allow one fine tick in the timing.
-    cycles = [max(1, math.ceil((ps - 1) * standard / 2_000_000 if standard else ps / tck)) for ps in times]
+    def clocks(ps):
+        return max(1, math.ceil((ps - 1) * standard / 2_000_000 if standard else ps / tck))
+
+    cycles = [clocks(ps) for ps in times]
     if allowed_cas is not None:
         cycles[0] = next((cl for cl in allowed_cas if cl >= cycles[0]), 0)
     if not all(0 < n <= 2048 for n in cycles) or not 500 <= mv <= 3600:
         return None
-    return {"kind": kind, "number": number, "rate": rate, "cycles": cycles, "mv": mv}
+    row = {"kind": kind, "number": number, "rate": rate, "cycles": cycles, "mv": mv}
+    extra = {key: clocks(ps) for key, ps in (secondary_ps or {}).items()
+             if 125 <= ps <= (1_000_000 if key.startswith("tRFC") else 200_000)}
+    if extra:
+        row["secondary"] = extra
+    return row
+
+
+def ddr1_spd(d):
+    # JEDEC 21-C 4.1.2.4, Appendix D: bits 0..6 denote CL 1..4 in half clocks.
+    # A zero whole-ns subfield in the quarter-ns minima is undefined.
+    if d[8] != 4 or not 1 <= d[18] <= 0x7f or d[27] < 4 or d[29] < 4 or not d[30]:
+        return []
+    primary = (d[29] * 250, d[27] * 250, d[30] * 1000)
+    extra = {"tRRD": d[28] * 250} if d[28] >= 4 else {}
+    if d[62] >> 4 == 1:  # Revision 1 added tRC and tRFC. Only tRC reserves FF.
+        if 0 < d[41] < 255:
+            extra["tRC"] = d[41] * 1000
+        if d[42]:
+            extra["tRFC"] = d[42] * 1000
+
+    rows = []
+    highest = d[18].bit_length() - 1
+    for step, offset in enumerate((9, 23, 25)):  # X, X-0.5, X-1, never the next set bit
+        bit = highest - step
+        if bit < 0 or not d[18] & (1 << bit):
+            continue
+        whole, tenth = divmod(d[offset], 16)
+        # Only unambiguous 3.0..15.9 ns periods; A-F are not DDR2 fractions.
+        if whole < 3 or tenth > 9:
+            if not step:
+                return []
+            continue
+        period = whole * 1000 + tenth * 100
+        cl = 1 + (bit / 2 if bit % 2 else bit // 2)
+        cycles = [cl] + [math.ceil(ps / period) for ps in primary]
+        row = {"kind": "jedec", "number": 0, "rate": (2_000_000 + period // 2) // period,
+               "cycles": cycles, "mv": 2500}
+        if extra:
+            row["secondary"] = {key: math.ceil(ps / period) for key, ps in extra.items()}
+        rows.append(row)
+    return rows
+
+
+def ddr2_spd(d):
+    # Byte 9 specifies tCK at the highest supported CAS latency. Fractions
+    # A-D denote quarter, third, two thirds and three quarters of a ns.
+    fraction = d[9] & 15
+    cl = d[18].bit_length() - 1
+    if d[8] != 5 or not 2 <= cl <= 7 or fraction >= 14:
+        return []
+    ps = fraction * 100 if fraction < 10 else (250, 333, 667, 750)[fraction - 10]
+    period = (d[9] >> 4) * 1000 + ps
+    if not 1500 <= period <= 5000:
+        return []
+    # Byte 40 extends tRFC to nine bits and holds both fractional codes.
+    def extended(ns, code):
+        fractions = (0, 250, 330, 500, 660, 750)
+        return ns * 1000 + fractions[code] if ns and code < len(fractions) else 0
+
+    extra = {"tRC": extended(d[41], (d[40] >> 4) & 7),
+             "tRFC": extended((d[40] & 1) * 256 + d[42], (d[40] >> 1) & 7)}
+    extra.update({key: d[i] * 250 for key, i in (("tRRD", 28), ("tWR", 36), ("tWTR", 37), ("tRTP", 38))
+                  if d[i] != 255})
+    row = spd_timings("jedec", 0, period, [period * cl, d[29] * 250, d[27] * 250, d[30] * 1000],
+                      1800, max_period=5000, secondary_ps=extra)
+    return [row] if row else []
+
+
+def spd_mtb(high, low):
+    # DDR3/4 share high nibbles between tRAS and tRC, and tWTR_S/L.
+    return ((high & 15) * 256 + low) * 125
+
+
+def spd_word(data, offset):
+    return struct.unpack_from("<H", data, offset)[0]
+
+
+def ddr3_spd(d):
+    # 125 ps MTB, 1 ps signed corrections from revision 1.1 onward.
+    if d[10:12] != bytes((1, 8)) or (d[1] >= 0x11 and d[9] != 0x11):
+        return []
+
+    def cas(mask):
+        return [bit + 4 for bit in range(15) if mask & (1 << bit)]
+
+    def fine(data, index, enabled):
+        return struct.unpack_from("b", data, index)[0] if enabled else 0
+
+    # XMP 1.1-1.3: independent 35-byte profiles, each with its own MTB.
+    # Only 1.3 has a shared FTB and signed fine offsets at +26..+30.
+    profiles = []
+    if (d[176:178] == b"\x0c\x4a" and d[179] in (0x11, 0x12, 0x13)
+            and (d[179] != 0x13 or d[184] == 0x11)):
+        for i, pos in enumerate((185, 220)):
+            if not d[178] & (1 << i) or d[180 + 2 * i:182 + 2 * i] != bytes((1, 8)):
+                continue
+            p = d[pos:pos + 35]
+            adj = [fine(p, j, d[179] == 0x13) for j in range(26, 31)]
+            mv = ((p[0] >> 5) & 3) * 1000 + (p[0] & 31) * 50
+            extra = {"tRC": spd_mtb(p[9] >> 4, p[11]) + adj[4], "tRFC": spd_word(p, 14) * 125,
+                     "tCWL": p[5] * 125, "tWR": p[8] * 125, "tRRD": p[17] * 125, "tWTR": p[20] * 125,
+                     "tRTP": p[16] * 125, "tFAW": spd_mtb(p[18], p[19])}
+            row = spd_timings("xmp", i + 1, p[1] * 125 + adj[0],
+                              [p[2] * 125 + adj[1], p[7] * 125 + adj[3], p[6] * 125 + adj[2], spd_mtb(p[9], p[10])],
+                              mv, cas(spd_word(p, 3)), XMP_RATES, secondary_ps=extra)
+            if row:
+                profiles.append(row)
+
+    def ps(index, correction):
+        return d[index] * 125 + fine(d, correction, d[1] >= 0x11)
+
+    mv = 1250 if d[6] & 4 else 1350 if d[6] & 2 else 0 if d[6] & 1 else 1500
+    extra = {"tRC": spd_mtb(d[21] >> 4, d[23]) + fine(d, 38, d[1] >= 0x11), "tRFC": spd_word(d, 24) * 125,
+             "tWR": d[17] * 125, "tRRD": d[19] * 125, "tWTR": d[26] * 125, "tRTP": d[27] * 125,
+             "tFAW": spd_mtb(d[28], d[29])}
+    row = spd_timings("jedec", 0, ps(12, 34), [ps(16, 35), ps(18, 36), ps(20, 37), spd_mtb(d[21], d[22])],
+                      mv, cas(spd_word(d, 14)), (800, 1066, 1333, 1600, 1866, 2133), secondary_ps=extra)
+    if row:
+        profiles.append(row)
+    return profiles
 
 
 def ddr4_spd(data):
     def mtb_ftb(coarse, fine):
         return data[coarse] * 125 + int.from_bytes(data[fine:fine + 1], "little", signed=True)
 
-    def tras(high, low):
-        return ((data[high] & 15) * 256 + data[low]) * 125
+    # tRAS through tRRD_L share a layout; fine corrections are profile-local.
+    def common(i, fine):
+        return {"tRC": spd_mtb(data[i] >> 4, data[i + 2]) + struct.unpack_from("b", data, fine)[0],
+                "tRFC1": spd_word(data, i + 3) * 125, "tRFC2": spd_word(data, i + 5) * 125,
+                "tRFC4": spd_word(data, i + 7) * 125, "tFAW": spd_mtb(data[i + 9], data[i + 10]),
+                "tRRD_S": mtb_ftb(i + 11, fine - 1), "tRRD_L": mtb_ftb(i + 12, fine - 2)}
 
     if data[17] != 0:  # Only the defined 125 ps / 1 ps JEDEC timebases.
         return []
@@ -425,27 +583,98 @@ def ddr4_spd(data):
                 mv = (encoded >> 7) * 1000 + (encoded & 0x7f) * 10
                 row = spd_timings("xmp", number, mtb_ftb(offset + 3, offset + 38),
                                   [mtb_ftb(offset + 8, offset + 37), mtb_ftb(offset + 9, offset + 36),
-                                   mtb_ftb(offset + 10, offset + 35), tras(offset + 11, offset + 12)], mv,
-                                  nominal=XMP_RATES)
+                                   mtb_ftb(offset + 10, offset + 35), spd_mtb(data[offset + 11], data[offset + 12])], mv,
+                                  nominal=XMP_RATES, secondary_ps=common(offset + 11, offset + 34))
                 if row:
                     profiles.append(row)
     tck = mtb_ftb(18, 125)
     mask = int.from_bytes(data[20:24], "little")
     start = 23 if mask & (1 << 31) else 7
     supported = [start + bit for bit in range(30) if mask & (1 << bit)]
-    row = spd_timings("jedec", 0, tck, [mtb_ftb(24, 123), mtb_ftb(25, 122), mtb_ftb(26, 121), tras(27, 28)],
-                      1200, supported, DDR4_RATES)
+    extra = common(27, 120)
+    extra.update({"tCCD_L": mtb_ftb(40, 117), "tWR": spd_mtb(data[41], data[42]),
+                  "tWTR_S": spd_mtb(data[43], data[44]), "tWTR_L": spd_mtb(data[43] >> 4, data[45])})
+    row = spd_timings("jedec", 0, tck,
+                      [mtb_ftb(24, 123), mtb_ftb(25, 122), mtb_ftb(26, 121), spd_mtb(data[27], data[28])],
+                      1200, supported, DDR4_RATES, secondary_ps=extra)
     if row:
         profiles.append(row)
     return profiles
 
 
-def ddr5_spd(data):
-    mask = int.from_bytes(data[24:29], "little")
+def ddr5_profile(d, number):
+    # JEDEC and XMP 3.0 both store tAA through tWR in ps, then refresh
+    # in ns. The following (ps, lower limit in clocks) triples differ in order.
+    ck, cas, aa, triples = (5, 7, 13, 31) if number else (20, 24, 30, 70)
+    mask = int.from_bytes(d[cas:cas + 5], "little")
     supported = [20 + 2 * bit for bit in range(40) if mask & (1 << bit)]
-    row = spd_timings("jedec", 0, struct.unpack_from("<H", data, 20)[0],
-                      struct.unpack_from("<4H", data, 30), 1100, supported, DDR5_RATES)
-    return [row] if row else []
+    rc, wr, rfc1, rfc2, rfcsb = struct.unpack_from("<5H", d, aa + 8)
+    extra = {"tRC": rc, "tWR": wr, "tRFC1": rfc1 * 1000, "tRFC2": rfc2 * 1000, "tRFCsb": rfcsb * 1000}
+    if number:
+        if (d[1] & 31) >= 20:
+            return None
+        mv = (d[1] >> 5) * 1000 + (d[1] & 31) * 50
+        names = ["tRRD_L", "tCCD_L_WR", "tCCD_L_WR2", "tCCD_L_WTR", "tCCD_S_WTR", "tCCD_L", "tRTP", "tFAW"]
+    else:
+        mv = 1100
+        if 2 <= d[4] >> 5 <= 5:  # 3DS packages only
+            extra.update({"tRFC1_dlr": spd_word(d, 48) * 1000, "tRFC2_dlr": spd_word(d, 50) * 1000,
+                          "tRFCsb_dlr": spd_word(d, 52) * 1000})
+        names = ["tRRD_L", "tCCD_L", "tCCD_L_WR", "tCCD_L_WR2", "tFAW", "tCCD_L_WTR", "tCCD_S_WTR", "tRTP"]
+        if d[1] >= 0x12:
+            names.extend(["tCCD_M", "tCCD_M_WR", "tCCD_M_WTR"])
+    floors = {}
+    for i, name in enumerate(names):
+        ps, floor = struct.unpack_from("<HB", d, triples + 3 * i)
+        if ps != 65535 and floor != 255:
+            extra[name], floors[name] = ps, floor
+    row = spd_timings("xmp" if number else "jedec", number, spd_word(d, ck), struct.unpack_from("<4H", d, aa),
+                      mv, supported, range(3200, 12801, 100) if number else DDR5_RATES, secondary_ps=extra)
+    if row:
+        for name, floor in floors.items():
+            if name in row.get("secondary", {}):
+                row["secondary"][name] = max(row["secondary"][name], floor)
+        if number and 1 <= (d[60] & 15) <= 3:
+            row.setdefault("secondary", {})["CR"] = d[60] & 15
+    return row
+
+
+def expo_profile(d, number):
+    # AMD EXPO 1.0 (DDR5XMPEditor RawEXPOProfile): 40 bytes per slot,
+    # no XMP CAS bitmap or JEDEC minimum-clock bytes. A zero tCK is empty.
+    if (d[0] & 31) >= 20:
+        return None
+    mv = (d[0] >> 5) * 1000 + (d[0] & 31) * 50
+    names = ("tRC", "tWR", "tRFC1", "tRFC2", "tRFCsb", "tRRD_L", "tCCD_L", "tCCD_L_WR",
+             "tCCD_L_WR2", "tFAW", "tCCD_L_WTR", "tCCD_S_WTR", "tRTP")
+    extra = {key: value * (1000 if key.startswith("tRFC") else 1)
+             for key, value in zip(names, struct.unpack_from("<13H", d, 14)) if value != 65535}
+    return spd_timings("expo", number, spd_word(d, 4), struct.unpack_from("<4H", d, 6), mv,
+                       nominal=range(3200, 12801, 100), secondary_ps=extra)
+
+
+def ddr5_spd(data):
+    profiles = []
+    # Separate CRCs for the header and every enabled vendor profile.
+    if data[640:643] == b"\x0c\x4a\x30" and binascii.crc_hqx(data[640:702], 0) == spd_word(data, 702):
+        for i, pos in enumerate((704, 768, 832)):
+            block = data[pos:pos + 64]
+            if (data[643] & (1 << i) and not block.startswith(b"EXPO")
+                    and binascii.crc_hqx(block[:62], 0) == spd_word(block, 62)):
+                row = ddr5_profile(block, i + 1)
+                if row:
+                    profiles.append(row)
+    # EXPO overlaps XMP slot 3; its CRC covers both profiles together.
+    if data[832:837] == b"EXPO\x10" and binascii.crc_hqx(data[832:958], 0) == spd_word(data, 958):
+        for number, pos in enumerate((842, 882), 1):
+            row = expo_profile(data[pos:pos + 40], number)
+            if row:
+                profiles.append(row)
+    if not data[19] & 1:  # Standard JEDEC timings only.
+        row = ddr5_profile(data, 0)
+        if row:
+            profiles.append(row)
+    return profiles
 
 
 def read_spd(path, size):
@@ -460,19 +689,47 @@ def read_spd(path, size):
     return b""
 
 
+def decode_spd(data, address):
+    if len(data) == 256 and data[2] in (7, 8):
+        if sum(data[:63]) & 255 != data[63]:
+            return None
+        if data[2] == 7 and data[62] != 0 and data[62] >> 4 != 1:
+            return None
+        # Before DDR3 the continuation bytes were stored literally.
+        bank = next((i for i in range(8) if data[64 + i] != 0x7f), 8)
+        vendor = ""
+        if bank < 8 and bin(data[64 + bank]).count("1") % 2:
+            vendor = JEP106.get((bank, data[64 + bank] & 127), "")
+        kind, decode = ("DDR1", ddr1_spd) if data[2] == 7 else ("DDR2", ddr2_spd)
+        part, length = 73, 18
+    else:
+        layout = {256: (11, "DDR3", 126, 117, 128, 18, ddr3_spd),
+                  512: (12, "DDR4", 126, 320, 329, 20, ddr4_spd),
+                  1024: (18, "DDR5", 510, 512, 521, 30, ddr5_spd)}.get(len(data))
+        if not layout:
+            return None
+        signature, kind, end, maker, part, length, decode = layout
+        covered = 117 if signature == 11 and data[0] & 128 else end
+        if (data[2] != signature or data[1] >> 4 != 1
+                or binascii.crc_hqx(data[:covered], 0) != int.from_bytes(data[end:end + 2], "little")):
+            return None
+        vendor = jedec_vendor(*data[maker:maker + 2])
+    name = data[part:part + length].rstrip(b" \x00\xff")
+    return {"address": address, "type": kind, "manufacturer": vendor,
+            "part": memory_label(name.decode("ascii")) if name.isascii() else "", "profiles": decode(data)}
+
+
 def spd_memory(sysfs):
     results, unreadable = [], 0
     physical, seen = sysfs / "devices", set()
     deadline = time.monotonic() + 2
-    for driver, size, memory_type, signature, crc_len, maker, part, part_len, decode in (
-        ("ee1004", 512, "DDR4", 0x0c, 126, 320, 329, 20, ddr4_spd),
-        ("spd5118", 1024, "DDR5", 0x12, 510, 512, 521, 30, ddr5_spd),
-    ):
+    for driver, size in (("eeprom", 256), ("at24", 256), ("ee1004", 512), ("spd5118", 1024)):
+        expected = "spd" if driver == "at24" else driver
         for alias in entries(sysfs / "bus/i2c/drivers" / driver):
             if not SPD_ADDRESS.fullmatch(alias.name) or alias.name in seen:
                 continue
             device = resolved_under(alias, physical)
-            if device is None or device.name != alias.name or read_text(device / "name", 32) != driver:
+            if device is None or device.name != alias.name or read_text(device / "name", 32) != expected:
                 continue
             if len(seen) >= MAX_MODULES:
                 return results, unreadable
@@ -481,21 +738,91 @@ def spd_memory(sysfs):
                 unreadable += 1
                 continue
             data = read_spd(device / "eeprom", size)
-            if (len(data) != size or data[2] != signature or data[1] >> 4 != 1
-                    or binascii.crc_hqx(data[:crc_len], 0) != int.from_bytes(data[crc_len:crc_len + 2], "little")):
+            spd = decode_spd(data, alias.name) if len(data) == size else None
+            if spd is None:
                 unreadable += 1
-                continue
-            name = data[part:part + part_len].rstrip(b" \x00\xff")
-            results.append({"address": alias.name, "type": memory_type,
-                            "manufacturer": jedec_vendor(*data[maker:maker + 2]),
-                            "part": memory_label(name.decode("ascii")) if name.isascii() else "",
-                            "profiles": decode(data)})
+            else:
+                results.append(spd)
     return results, unreadable
 
 
-# Active timings of the DDR4 controller in a Xeon E5 v4: register, lowest and highest bit. The
-# layout is in volume 2 of Intel's datasheet for the Xeon E5 v2, and the registers from 0x298 on
-# came with DDR4. On the MS-7883 all of these agree with the values and names in the BIOS.
+# Intel E5 v1/v2: 10.[0145] and (on two-HA parts) 1e.[0145];
+# corresponding DIMMMTR functions at 0f.[2345] and 1d.[2345].
+DDR3_LAYOUTS = (
+    # Intel 326509 Table 4-14: v1 channels 0–3 use functions 4, 5, 0, 1.
+    (("3cb4", "3cb5", "3cb0", "3cb1"), ("3caa", "3cab", "3cac", "3cad")),
+    (("0eb0", "0eb1", "0eb4", "0eb5", "0ef0", "0ef1", "0ef4", "0ef5"),
+     ("0eaa", "0eab", "0eac", "0ead", "0e6a", "0e6b", "0e6c", "0e6d")),
+)
+
+
+def ddr3_timings(registers, ivy):
+    # Intel 326509 §4.4.11 (v1), 329188 §§2.6.10–25 (v2). The earlier
+    # three-word sampler published only TCDBP, TCRAP and TCRFTP.
+    if len(registers) not in (3, 7, 11) or 0xffffffff in registers:
+        return None
+    dbp, rap = registers[:2]
+    refresh = registers[2 if len(registers) == 3 else 5]
+    cr = rap >> 30
+    cwl = dbp >> 14 & 31
+    if cr == 1 or cwl < 5:
+        return None
+    # Follow the counter definition, not the copied v1 examples: v2
+    # supplies bits 15:1 with a hardwired zero LSB; v1 supplies 14:0.
+    t = {"CL": dbp >> 9 & 31, "tRCD": dbp & 31, "tRP": dbp >> 5 & 15, "tRAS": dbp >> 19 & 63,
+         "CR": cr or 1, "tCWL": cwl, "tRFC": refresh >> 15 & 1023, "tREFI": (refresh & 32767) * (2 if ivy else 1),
+         "tWR": rap >> 24 & 31, "tRTP": rap >> 4 & 15, "tWTR": rap >> 12 & 15,
+         "tRRD": rap & 7, "tFAW": rap >> 16 & 63, "tCKE": rap >> 8 & 15}
+    if (not all(t.values()) or not 4 <= t["CL"] <= 18 or t["tRAS"] < t["tRCD"]
+            or t["tRFC"] < 32 or t["tREFI"] < 1000):
+        return None
+    # T_WTR is internal. Command separations use the unadjusted TCDBP CWL.
+    t["tWRRDSR"] = cwl + 4 + t["tWTR"]
+    if ivy and rap >> 22 & 3:
+        t["tPRPDEN"] = rap >> 22 & 3
+    if refresh >> 25:
+        t["tREFIx9"] = (refresh >> 25) * 1024
+    if len(registers) == 3:
+        return t, {}
+    rwp, other, rfp, _, sr = registers[2:7]
+    adjust = other >> 8 & 7
+    if adjust >= 4 and cwl == 5:
+        return None
+    delta = cwl - t["CL"]
+    wrdr = (rwp >> 18 & 7) | ((rwp >> 30) << 3 if ivy else 0)
+    t.update(tCWL=cwl + (adjust if adjust < 4 else -1), tCCD=4 + (rwp >> 27 & 7),
+             tRDRDDR=5 + (rwp & 7), tRDRDDD=5 + (rwp >> 3 & 7),
+             tWRWRDR=5 + (rwp >> 6 & 7), tWRWRDD=5 + (rwp >> 9 & 7),
+             tWRRDDR=6 + delta + wrdr, tWRRDDD=6 + delta + (rwp >> 21 & 7))
+    # Production v1 moved these to TCOTHP. v2 references TCOTHP2 but
+    # does not specify its layout; neither stale copy is authoritative.
+    if not ivy:
+        t.update(tRDWRSR=6 - delta + (other >> 20 & 15), tRDWRDR=6 - delta + (other >> 12 & 15),
+                 tRDWRDD=6 - delta + (other >> 16 & 15))
+    if min(t.values()) <= 0:
+        return None
+    optional = {"tXP": other >> 5 & 7, "tXPDLL": other & 31, "tCS_OE": other >> 28,
+                "tODT_OE": other >> 24 & 15, "OREFNI": rfp & 255, "tMOD": sr >> 27,
+                "tZQoper": sr >> 16 & 1023}
+    if 3 <= (offset := sr >> 12 & 15) <= 11:
+        t["tXS"] = t["tRFC"] + offset
+    if (sr & 4095) >= 128:
+        t["tXSDLL"] = sr & 4095
+    if len(registers) == 11:
+        zq, rdimm, clock, mrs = registers[7:]
+        # RDIMM command words (23c) are not DDR3 MRS commands (244).
+        optional.update(tSTAB=rdimm >> 16 & 8191, tMRD_RDIMM=rdimm & 15, tMRD=mrs & 15)
+        if (clock & 15) >= 2:
+            t["tCKOFF"] = clock & 15
+        if (zq >> 8 & 255) >= 32:
+            t["tZQCS"] = zq >> 8 & 255
+        if (zq & 255) >= 2:
+            t["tZQCSperiod"] = (zq & 255) * 128 * t["tREFI"]
+    t.update((key, value) for key, value in optional.items() if value)
+    return t, {}
+
+
+# Xeon E5 v4 DDR4 layout, cross-checked on the MS-7883.
 TIMING_REGISTERS = (0x200, 0x204, 0x208, 0x20c, 0x214, 0x218, 0x220, 0x22c, 0x23c, 0x298, 0x2a0)
 TIMING_FIELDS = {
     "CL": (0x200, 9, 13), "tRCD": (0x200, 0, 4), "tRP": (0x200, 27, 31), "tRAS": (0x200, 19, 24),
@@ -597,45 +924,253 @@ def channel_registers(rows, devices, count):
     return result
 
 
-def memory_snapshot(path, now_ms):
+def memory_snapshot(path, now_ms, legacy=None):
     # The service reads these once a minute.
     record = service_record(path, now_ms, ["channels", "modules", "scrambling"], 150_000)
     if record is None:
         return None
-    channels = channel_registers(record["channels"], TIMING_DEVICES, len(TIMING_REGISTERS))
-    modules = channel_registers(record["modules"], MODULE_DEVICES, 3)
     scrambling = record["scrambling"]
+    if legacy:
+        timing, slots = ({device: divmod(i, 4) for i, device in enumerate(ids)} for ids in legacy)
+        rows = record["channels"]
+        if scrambling != [] or not isinstance(rows, list) or len(rows) > 64:
+            return None
+        channels = {}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("registers"), list):
+                return None
+            words = row["registers"]
+            count = len(words)
+            parsed = channel_registers([row], timing, count)
+            if not parsed or channels.keys() & parsed.keys():
+                return None
+            # Device 30 has only the common seven words. TCMRS is four
+            # bits; don't accept DDR4's eleven words as a DDR3 payload.
+            if count not in (3, 7 if row["device"] in legacy[0][4:] else 11) or (count == 11 and words[10] > 15):
+                return None
+            channels.update(parsed)
+        modules = channel_registers(record["modules"], slots, 3)
+    else:
+        channels = channel_registers(record["channels"], TIMING_DEVICES, len(TIMING_REGISTERS))
+        modules = channel_registers(record["modules"], MODULE_DEVICES, 3)
     if (channels is None or modules is None or not isinstance(scrambling, list) or len(scrambling) > 64
             or not all(whole(bits, 0, 7) for bits in scrambling)):
         return None
     return channels, modules, scrambling
 
 
+# AMD 26094 rev 3.30 §§3.5.9–11: F2x88/8c/90/94. Tref describes a
+# programmed clock/refresh pair, not a measured number of cycles.
+def k8_timings(words):
+    low, high, cfg, clk = words
+    # DramEn, no init/self-refresh/disabled receivers, valid ratio and driven clock.
+    if (cfg & 0x01003500 != 0x400 or not clk & (1 << 25) or not clk & 0x3c000000
+            or clk & 0x418010f0 or low & 0xe8088008 or high & 0xff8fe08e):
+        return None
+    cl = {1: 2, 2: 3, 5: 2.5}.get(low & 7)
+    rc, rcd, rrd, ras, rp = 7 + (low >> 4 & 15), low >> 12 & 7, low >> 16 & 7, low >> 20 & 15, low >> 24 & 7
+    rwt, cwl = 1 + (high >> 4 & 7), 1 + (high >> 20 & 7)
+    memclk = {0: 100, 2: 133, 5: 166, 7: 200}.get(clk >> 20 & 7)
+    tref = high >> 8 & 31
+    if (not cl or rc > 13 or not 2 <= rcd <= 6 or not 2 <= rrd <= 4 or ras < 5 or not 2 <= rp <= 6
+            or rwt > 6 or cwl > 2 or not memclk or tref >> 3 > 2 or tref & 7 > 3):
+        return None
+    idle = (0, 4, 8, 16, 32, 64, 128, 256)[clk >> 16 & 7]
+    timings = dict(CL=cl, tRCD=rcd, tRP=rp, tRAS=ras, tRC=rc, tRFC=9 + (low >> 8 & 15), tRRD=rrd,
+                   tWR=2 + (low >> 28 & 1), tWTR=1 + (high & 1), tRWT=rwt, tCWL=cwl,
+                   CR=1 + (cfg >> 28 & 1), IdleLimit=idle)
+    interval, nominal = (15.6, 7.8, 3.9)[tref >> 3], (100, 133, 166, 200)[tref & 7]
+    modes = dict(Idle="dynamic" if clk & (1 << 19) else "static", MemClk=f"{memclk} MHz",
+                 Tref=f"{interval} us @ {nominal} MHz", AsyncLat=f"{clk & 15} ns",
+                 RdPreamble=f"{2 + (clk >> 8 & 15) / 2:g} ns")
+    return timings, modes
+
+
+def i845_timings(pe, drt, drc):
+    # Intel 82845 DDR §§3.5.17–18 vs 82845GE/PE §§3.5.1.18–19. Format rev 0,
+    # initialization complete, normal operation and DDR (not SDR) are mandatory.
+    if drc >> 29 != 1 or drc & 0x7f != 0x71:
+        return None
+    idle = drt >> (15 if pe else 16) & 7
+    refresh = {1: "15.6 us", 2: "7.8 us", 3: "64 us", 7: "64 cycles"}.get(drc >> (7 if pe else 8) & 7)
+    if idle > 4 or not refresh:
+        return None
+    modes = dict(Idle=("infinite", "0 cycles", "8 cycles", "16 cycles", "64 cycles")[idle], Tref=refresh)
+    ras = drt >> 9 & 3
+    if pe:
+        cl, rcd, rp = drt >> 5 & 3, drt >> 2 & 3, drt & 3
+        if cl == 3 or rcd not in (1, 2) or rp not in (1, 2) or drt & 0x800:
+            return None
+        modes["tRASmax"] = "120 us"
+        return dict(CL=(2.5, 2, 1.5)[cl], tRCD=4 - rcd, tRP=4 - rp, tRAS=8 - ras), modes
+    cl = drt >> 4 & 3
+    if cl > 1 or ras == 3 or drc & 0x0f100000:
+        return None
+    return dict(CL=(2.5, 2)[cl], tRCD=3 - (drt >> 2 & 1), tRP=3 - (drt & 1), tRAS=7 - ras), modes
+
+
+def k8_cpu(sysfs):
+    # 1022:1102 is shared with DDR2. Check Linux's CPUID fields for every CPU.
+    system = sysfs.parent if sysfs.name == "sys" else sysfs
+    info = read_text(system / "proc/cpuinfo", 1 << 20)
+    if not info:
+        return False
+    for cpu in info.split("\n\n"):
+        fields = {}
+        for line in cpu.splitlines():
+            key, sep, value = line.partition(":")
+            key = key.strip()
+            if sep and key in ("vendor_id", "cpu family", "model"):
+                if key in fields:
+                    return False
+                fields[key] = value.strip()
+        if (fields.get("vendor_id") != "AuthenticAMD" or fields.get("cpu family") != "15"
+                or not 4 <= (cpu_number(fields.get("model", "")) or 0) <= 0x2f):
+            return False
+    return True
+
+
+def k8_snapshot(path, now_ms, devices):
+    record = service_record(path, now_ms, ["k8"], 150_000) if path else None
+    nodes = {}
+    if not record or not isinstance(record["k8"], list) or not 1 <= len(record["k8"]) <= len(devices):
+        return None
+    for row in record["k8"]:
+        if not isinstance(row, dict) or set(row) != {"slot", "registers"}:
+            return None
+        slot, words = row["slot"], row["registers"]
+        if (not whole(slot, 0x18, 0x1f) or slot not in devices or slot in nodes or not isinstance(words, list)
+                or len(words) != 4 or not all(whole(v, 0, 0xffffffff) for v in words)):
+            return None
+        nodes[slot] = words
+    return nodes
+
+
+def ddr1_config(device, expected, offsets):
+    # Recheck identity on the same descriptor before reading beyond the header.
+    try:
+        fd = os.open(device / "config", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.pread(fd, 4, 0) != struct.pack("<I", expected):
+                return ()  # Wrong device, not a protected timing register.
+            return tuple(struct.unpack("<I", os.pread(fd, 4, offset))[0] for offset in offsets)
+        finally:
+            os.close(fd)
+    except (OSError, struct.error):
+        return None
+
+
+def ddr1_memory(sysfs, path, now_ms):
+    def identify(addr, vendor):
+        device = resolved_under(sysfs / "bus/pci/devices" / addr, sysfs)
+        if device and device.name == addr and read_text(device / "vendor") == vendor:
+            return device, read_text(device / "device")
+        return None, None
+
+    devices = {}
+    for slot in range(0x18, 0x20):
+        device, code = identify(f"0000:00:{slot:02x}.2", "0x1022")
+        if code == "0x1102":
+            devices[slot] = device
+    sets, undecoded = [], 0
+    if devices:
+        if not k8_cpu(sysfs):
+            return None
+        nodes = {}
+        for slot, device in devices.items():
+            regs = ddr1_config(device, 0x11021022, (0x88, 0x8c, 0x90, 0x94))
+            if regs == ():
+                return None
+            if regs:
+                nodes[slot] = regs
+        # Never splice a protected record into a direct reading.
+        if not nodes:
+            nodes = k8_snapshot(path, now_ms, devices)
+            if not nodes:
+                return dict(status="sampler_unavailable", undecoded=0, sets=[], grade=None, scrambling=None)
+        for slot, regs in sorted(nodes.items()):
+            decoded = k8_timings(regs)
+            if decoded:
+                group_channel(sets, f"00:{slot:02x}.2", *decoded)
+            else:
+                undecoded += 1
+        source = "amd_k8"
+    else:
+        device, code = identify("0000:00:00.0", "0x8086")
+        if code not in ("0x1a30", "0x2560"):
+            return None
+        regs = ddr1_config(device, int(code, 16) << 16 | 0x8086, (0x78, 0x7c))
+        decoded = regs and i845_timings(code == "0x2560", *regs)
+        if not decoded:
+            return None
+        group_channel(sets, "00:00.0", *decoded)
+        source = "intel_845"
+    if sets:
+        return dict(source=source, type="DDR1", status="", undecoded=undecoded, sets=sets, grade=None, scrambling=None)
+    return None
+
+
 def controller_memory(sysfs, path, now_ms, modules):
     """Active timings from the memory controller, grouped by channels with equal values."""
     result = {"status": "unsupported", "undecoded": 0, "sets": [], "grade": None, "scrambling": None}
-    if not any(read_text(p / "device").removeprefix("0x") in TIMING_DEVICES and read_text(p / "vendor") == "0x8086"
-               for p in entries(sysfs / "bus/pci/devices")):
+    if memory_type_matches("DDR1", modules):
+        active = ddr1_memory(sysfs.resolve(), path, now_ms)
+        if active:
+            return active
+    if any(m["type"] in ("DDR", "DDR1") for m in modules):
         return result
-    record = memory_snapshot(path, now_ms) if path else None
+    devices = {(int(p.name[5:7], 16), read_text(p / "device").removeprefix("0x"))
+               for p in entries(sysfs / "bus/pci/devices") if PCI.fullmatch(p.name)
+               and read_text(p / "vendor") == "0x8086"}
+    ids = {device for _, device in devices}
+    legacy = next((layout for layout in DDR3_LAYOUTS if ids.intersection(layout[0])), None)
+    if not legacy and not ids.intersection(TIMING_DEVICES):
+        return result
+    record = memory_snapshot(path, now_ms, legacy) if path else None
     if record is None:
         return {**result, "status": "sampler_unavailable"}
     channels, slots, scrambling = record
+    # Match every published timing and DIMM function to this machine, not
+    # just one PCI ID somewhere on another socket.
+    if legacy:
+        timing, dimm = ({key: divmod(i, 4) for i, key in enumerate(keys)} for keys in legacy)
+    else:
+        timing, dimm = TIMING_DEVICES, MODULE_DEVICES
+
+    def present(mapping):
+        return {(bus, *mapping[device]) for bus, device in devices if device in mapping}
+
+    if not channels or not channels.keys() <= present(timing) or not slots.keys() <= present(dimm):
+        return {**result, "status": "sampler_unavailable"}
+    if legacy:
+        result.update(source="xeon_ddr3", type="DDR3")
     rates = [m["configuredMts"] for m in modules if m["type"] == "DDR4" and m["configuredMts"]]
     rate = max(rates) if rates and len(rates) == len(modules) else None
     buses = {bus for bus, _, _ in channels}
+    # Two-HA Ivy parts can enumerate unused upper channel functions.
+    wide = {key[0] for key in channels if key[2] > 1 and (not legacy or
+            (0xffffffff not in slots.get(key, ()) and any(m & 0x4000 for m in slots.get(key, ()))))}
     sets = []
     for place, registers in sorted(channels.items()):
-        decoded = channel_timings(registers)
+        if legacy:
+            populated = slots.get(place)
+            if populated is None or 0xffffffff in populated:
+                result["undecoded"] += 1
+                continue
+            if not any(m & 0x4000 for m in populated):
+                continue
+            decoded = ddr3_timings(registers, ivy=legacy is DDR3_LAYOUTS[1])
+        else:
+            decoded = channel_timings(registers)
         if decoded is None:
             result["undecoded"] += 1
             continue
         below = {}
-        if rate:
+        if rate and not legacy:
             result["grade"], below = below_minimum(decoded[0], rate, chip_width(slots.get(place, [])))
         # Large dies have two controllers with two channels each: A and B, then C and D.
         bus, controller, number = place
-        each = 4 if any(b == bus and n > 1 for b, _, n in channels) else 2
+        each = 4 if bus in wide else 2
         name = "ABCDEFGH"[each * controller + number]
         label = f"{bus:02x} {name}" if len(buses) > 1 else name
         found = {"timings": decoded[0], "chips": decoded[1], "below": below}
@@ -650,12 +1185,216 @@ def controller_memory(sysfs, path, now_ms, modules):
             "scrambling": states == {7} if states in ({7}, {0}) else None}
 
 
+# CoreFreq x86_64 corefreq-cli -M, C locale. Match each entire heading before
+# assigning its data columns. The JSON export aliases modern turnarounds as
+# DDR3 and omits most Zen banks. Never parse the subsequent DIMM geometry.
+CORE_ZEN = (
+    ("Cha CL RCDr RCDw RP RAS RC RRDs RRDl FAW WTRs WTRl WR clRR clWW",
+     "CL tRCD_RD tRCD_WR tRP tRAS tRC tRRD_S tRRD_L tFAW tWTR_S tWTR_L tWR tRDRDSCL tWRWRSCL"),
+    ("CWL RTP RdWr WrRd scWW sdWW ddWW scRR sdRR ddRR drRR drWW drWR drRRD",
+     "tCWL tRTP tRDWR tWRRD tWRWRSC tWRWRSD tWRWRDD tRDRDSC tRDRDSD tRDRDDD tRDRDSC_DLR tWRWRSC_DLR tWRRDSC_DLR tRRD_DLR"),
+    ("REFI RFC1 RFC2 RFCsb RCPB RPPB BGS:Alt Ban Page CKE CMD GDM ECC",
+     "tREFI tRFC1 tRFC2 tRFCsb tRCPB tRPPB BGS BGS_ALT Ban tRCPage tCKE CR GDM ECC"),
+    ("MRD:PDA MOD:PDA WRMPR STAG PDM RDDATA WRD WRL RDL XS XP CPDED",
+     "tMRD tMRD_PDA tMOD tMOD_PDA tWRMPR tSTAG PDM tRDDATA tPHYWRD tPHYWRL tPHYRDL tXS tXP tCPDED"),
+)
+CORE_INTEL = (
+    ("Cha CL RCDr RCDw RP RAS RRDs RRDl FAW WR RTPr WTPr CWL CKE CMD",
+     "CL tRCD_RD tRCD_WR tRP tRAS tRRD_S tRRD_L tFAW tWR tRTPr tWTPr tCWL tCKE CR"),
+    ("sgRR dgRR drRR ddRR sgRW dgRW drRW ddRW sgWR dgWR drWR ddWR",
+     "tRDRD_SG tRDRD_DG tRDRD_DR tRDRD_DD tRDWR_SG tRDWR_DG tRDWR_DR tRDWR_DD tWRRD_SG tWRRD_DG tWRRD_DR tWRRD_DD"),
+    ("sgWW dgWW drWW ddWW REFI RFC XS XP CPDED GEAR ECC",
+     "tWRWR_SG tWRWR_DG tWRWR_DR tWRWR_DD tREFI tRFC tXS tXP tCPDED Gear ECC"),
+)
+CORE_LEGACY = (
+    ("Cha CL RCD RP RAS RRD RFC WR RTPr WTPr FAW B2B CWL CMD REFI",
+     "CL tRCD tRP tRAS tRRD tRFC tWR tRTPr tWTPr tFAW B2B tCWL CR tREFI"),
+    ("ddWR drWR srWR ddRW drRW srRW ddRR drRR srRR ddWW drWW srWW CKE ECC",
+     "tWRRDDD tWRRDDR tWRRDSR tRDWRDD tRDWRDR tRDWRSR tRDRDDD tRDRDDR tRDRDSR tWRWRDD tWRWRDR tWRWRSR tCKE ECC"),
+)
+CORE_CHANNELS = {"Single": 1, "Dual": 2, "Triple": 3, "Quad": 4, "Six": 6, "Eight": 8, "Twelve": 12}
+
+
+def corefreq_cell(timings, modes, key, value):
+    if key in ("GDM", "BGS", "BGS_ALT"):
+        if value not in ("ON", "OFF"):
+            raise ValueError
+        modes[key] = value
+    elif key == "PDM":
+        if not re.fullmatch(r"(?:[0-9]|1[0-5]):[FP]:[01]", value):
+            raise ValueError
+        modes[key] = value
+    elif key == "Ban":
+        m = re.fullmatch(r"R([0-9])W([0-9])", value)
+        if not m:
+            raise ValueError
+        timings.update(tRDRDBAN=int(m[1]), tWRWRBAN=int(m[2]))
+    elif key == "Gear":
+        if value not in ("0", "1", "2", "4"):
+            raise ValueError
+        if value != "0":
+            modes[key] = value
+    else:
+        if key == "CR":
+            if not re.fullmatch("[0-3]T", value):
+                raise ValueError
+            value = value[:-1]
+        if not re.fullmatch("[0-9]{1,7}", value) or int(value) > (1_048_575 if key == "tREFI" else 65535):
+            raise ValueError
+        # CoreFreq leaves unavailable fields at zero. ECC is not a timing.
+        if key != "ECC" and int(value):
+            timings[key] = int(value)
+
+
+# Only the packaged, unprivileged helper can query the optional ryzen_smu
+# device. Preserve the active P-state and every populated chip select with
+# distinct refresh timings. Do not assume consecutive UMC or CS numbers.
+UMC_FIELDS = frozenset("""CL tRAS tRCD_RD tRCD_WR tRP tRC CR tRRD_S tRRD_L tRRD_DLR tRTP tFAW tFAW_SLR tFAW_DLR
+tCWL tWTR_S tWTR_L tWR tPPD tRCPage tRDRDDD tRDRDSD tRDRDSC tRDRDSC_DLR tRDRDSCL
+tWRWRDD tWRWRSD tWRWRSC tWRWRSC_DLR tWRWRSCL tWRRD tRDWR tWRRDSC_DLR tZQCS tZQoper
+tREFI tMRD tMOD tMRD_PDA tMOD_PDA tXS tDLL tALERT_CRC tALERT_PARITY tRANK_BUSY tPD
+tPOWERDOWN tPRE_PD tSTAG tXP tCACSH tCPDED tCKE tRDDATA tPHYWRL tPHYRDL tPHYWRD tPARIN_LAT tWRMPR
+""".split())
+UMC_DDR5 = frozenset("tRCPB tRPPB tRDRDBAN tWRWRBAN tSTAGsb tRDPRE tWRPRE tRDPOST tWRPOST".split())
+UMC_ZERO = frozenset("tPPD tWRRD tRDRDBAN tWRWRBAN tSTAGsb tPHYWRD tRDPOST tWRPOST".split())
+
+
+def umc_memory(report, modules):
+    if not report or len(report) > MAX_QUERY_BYTES or not report.isascii():
+        return None
+    try:
+        raw = json.loads(report, object_pairs_hook=unique_keys)
+        if (not isinstance(raw, dict) or set(raw) != {"version", "type", "channels"}
+                or not whole(raw["version"], 1, 1) or not isinstance(raw["channels"], list)
+                or not 1 <= len(raw["channels"]) <= 12):
+            return None
+        kind = raw["type"]
+        if kind not in ("DDR4", "DDR5", "LPDDR4", "LPDDR5") or not memory_type_matches(kind, modules):
+            return None
+        fields = UMC_FIELDS | UMC_DDR5 if kind.endswith("5") else UMC_FIELDS
+        refresh = {"tRFC1", "tRFC2", "tRFCsb", "tREFSBRD"} if kind.endswith("5") else {"tRFC1", "tRFC2", "tRFC4"}
+        sets, seen = [], set()
+        for ch in raw["channels"]:
+            if not isinstance(ch, dict) or set(ch) != {"id", "pstate", "modes", "timings", "refresh"}:
+                return None
+            index, ps, modes, t, ranks = (ch[k] for k in ("id", "pstate", "modes", "timings", "refresh"))
+            if (not whole(index, 0, 11) or index in seen or not whole(ps, 0, 3)
+                    or modes not in ({"GDM":"ON"}, {"GDM":"OFF"}) or not isinstance(t, dict)
+                    or not {"CL", "tRP", "tRCD_RD", "tRAS"} <= t.keys() <= fields
+                    or not isinstance(ranks, list) or len(ranks) > 4):
+                return None
+            seen.add(index)
+            for k, v in t.items():
+                high = 2 if k == "CR" else 127 if k == "tRAS" else 63 if k in ("CL", "tRP", "tRCD_RD", "tRCD_WR") else 65535
+                if not whole(v, 0 if k in UMC_ZERO else 1, high):
+                    return None
+            label = f"UMC{index}:P{ps}"
+            if not ranks:
+                group_channel(sets, label, t, modes)
+            populated = set()
+            for rank in ranks:
+                if not isinstance(rank, dict) or not {"cs", "tRFC1"} <= rank.keys() <= refresh | {"cs"}:
+                    return None
+                cs = rank["cs"]
+                times = {k:v for k,v in rank.items() if k != "cs"}
+                if not whole(cs, 0, 3) or cs in populated or not all(whole(n, 1, 65535) for n in times.values()):
+                    return None
+                populated.add(cs)
+                group_channel(sets, f"{label}:CS{cs}", t | times, modes)
+        return dict(source="amd_umc", type=kind, status="", undecoded=0, sets=sets, grade=None, scrambling=None)
+    except (ValueError, RecursionError):
+        return None
+
+
+def memory_type_matches(kind, modules):
+    if kind == "DDR1":
+        return all(m["type"] in ("", "DDR", "DDR1") for m in modules)
+    kinds = ("DDR", "DDR1", "DDR2", "DDR3", "DDR4", "DDR5", "LPDDR2", "LPDDR3", "LPDDR4", "LPDDR5")
+    return all(m["type"] not in kinds or m["type"] == kind for m in modules)
+
+
+def group_channel(sets, label, timings, modes):
+    same = next((s for s in sets if s["timings"] == timings and s["modes"] == modes), None)
+    if same:
+        same["channels"].append(label)
+    else:
+        sets.append(dict(channels=[label], timings=timings, modes=modes, chips={}, below={}))
+
+
+def corefreq_memory(report, modules):
+    """Return one complete provider snapshot, never a splice of two sources."""
+    if not report or not report.isascii() or len(report) > MAX_QUERY_BYTES or "\0" in report:
+        return None
+    lines = [" ".join(line.split()) for line in report.splitlines() if line.strip()]
+    starts = [i for i, line in enumerate(lines) if line.startswith("Controller #")]
+    sets, undecoded, total, kind, layout = [], 0, 0, None, None
+    try:
+        for mc, i in enumerate(starts):
+            head = lines[i].split()
+            if head[:2] != ["Controller", f"#{mc}"] or mc >= 64:
+                return None
+            if head[2:] == ["Undefined"] and (i + 1 == len(lines) or lines[i + 1].startswith("Controller #")):
+                continue
+            if head[3:] != ["Channel"]:
+                return None
+            count = CORE_CHANNELS[head[2]]
+            total += count
+            match = re.fullmatch(r"^Bus Rate ?[0-9]+(?: (?:MHz|MT/s|MB/s))? Bus Speed ?[0-9]+(?: (?:MHz|MT/s|MB/s))?"
+                                 r" (?:REG )?((?:LP)?DDR[2-5]) Speed ?[0-9]+(?: (?:MHz|MT/s|MB/s))?$", lines[i + 1])
+            if not match or total > 64 or (kind and kind != match[1]):
+                return None
+            kind = match[1]
+            if not memory_type_matches(kind, modules):
+                return None
+            i += 2
+            banks = CORE_LEGACY if kind[-1] in "23" else CORE_ZEN if lines[i] == CORE_ZEN[0][0] else CORE_INTEL
+            if layout and layout is not banks:
+                return None
+            layout = banks
+            rows = [({}, {}) for _ in range(count)]
+            for header, columns in banks:
+                if kind.endswith("4"):
+                    header, columns = header.replace("RFCsb", "RFC4"), columns.replace("tRFCsb", "tRFC4")
+                if lines[i] != header:
+                    return None
+                i += 1
+                for ch, (timings, modes) in enumerate(rows):
+                    fields = lines[i].split()
+                    # CoreFreq prints #%-2u%5u: channels 10/11 can touch tREFI.
+                    if (ch >= 10 and columns.startswith("tREFI ")
+                            and re.fullmatch(fr"#{ch}[0-9]{{5,7}}", fields[0])):
+                        fields[:1] = [f"#{ch}", fields[0][3:]]
+                    names = columns.split()
+                    if len(fields) != len(names) + 1 or fields[0] != f"#{ch}":
+                        return None
+                    for key, value in zip(names, fields[1:]):
+                        corefreq_cell(timings, modes, key, value)
+                    i += 1
+            if i < len(lines) and not lines[i].startswith(("DIMM Geometry ", "Controller #")):
+                return None
+            for ch, (timings, modes) in enumerate(rows):
+                primary = ("CL", "tRCD" if banks is CORE_LEGACY else "tRCD_RD", "tRP", "tRAS")
+                if not all(0 < timings.get(key, 0) <= 1023 for key in primary):
+                    undecoded += 1
+                    continue
+                group_channel(sets, f"MC{mc}:{ch}", timings, modes)
+    except (IndexError, KeyError, ValueError):
+        return None
+    if sets:
+        return dict(source="corefreq", type=kind, status="", undecoded=undecoded, sets=sets, grade=None, scrambling=None)
+    return None
+
+
 def memory_inventory(sysfs, udevadm, controller=None):
     firmware, modules = firmware_memory(udev_memory_properties(udevadm))
     spd, unreadable = spd_memory(sysfs.resolve())
+    active = controller_memory(sysfs, controller, boot_ms(), modules)
+    if not active["sets"] and controller is not None and sysfs == Path("/sys"):
+        active = (umc_memory(bounded_query(Path("/usr/lib/omarchy-hwinfo/umc-reader")), modules)
+                  or corefreq_memory(bounded_query(Path("/usr/bin/corefreq-cli"), "-M"), modules) or active)
     return {"version": VERSION, "memory": {"firmware": firmware, "modules": modules, "spd": spd,
                                            "spdUnreadable": unreadable,
-                                           "controller": controller_memory(sysfs, controller, boot_ms(), modules)}}
+                                           "controller": active}}
 
 
 def cpu_numbers(value):
@@ -681,6 +1420,43 @@ def sample(sensor_id, label, kind, value, method, source, status=""):
 
 def make_group(group_id, kind, label, detail):
     return {"id": group_id, "kind": kind, "label": clean(label), "detail": clean(detail), "sensors": []}
+
+
+def bmc_group(path, now_ms):
+    """One opt-in, user-private management controller, never a local power domain."""
+    frame = service_record(path, now_ms, ["target", "protocol", "sensors"], 120_000, private=True)
+    if not frame:
+        return None
+    target, protocol, rows = frame["target"], frame["protocol"], frame["sensors"]
+    names = {"redfish": "Redfish", "ipmi": "IPMI 2.0", "local": "Local IPMI"}
+    if (not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", target)
+            or not isinstance(protocol, str) or protocol not in names
+            or not isinstance(rows, list) or len(rows) > 256):
+        return None
+    source = names[protocol]
+    group = make_group(f"bmc:{protocol}:{target}", "bmc", f"BMC · {target} · {source}", "Management controller")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "label", "kind", "value"}:
+            return None
+        key, label, kind, value = row["id"], row["label"], row["kind"], row["value"]
+        if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", key) or key in seen
+                or not isinstance(label, str) or not re.fullmatch(r"[ -~]{1,72}", label) or not label.strip()
+                or "<" in label or ">" in label
+                or kind not in ("power", "voltage", "current", "temperature", "fan", "percent")):
+            return None
+        if value is not None:
+            low = 0 if kind in ("power", "fan", "percent") else -1e9
+            high = 100 if kind == "percent" else 1e9
+            if type(value) not in (float, int) or not low <= value <= high:
+                return None
+        seen.add(key)
+        group["sensors"].append(sample(key, label, kind, value, "bmc", f"{source} / {key}"))
+    if not rows:
+        group["sensors"].append(sample("bmc/telemetry", "BMC telemetry", "availability", None, "bmc", source))
+    for sensor in group["sensors"]:
+        sensor["sampleMs"] = frame["sampled_ms"]
+    return group
 
 
 def amdgpu_names(path):
@@ -749,11 +1525,78 @@ def pmbus_estimates(rows, chip):
 def board_name(dmi, identity):
     # Cosmetic fallback only; the exact raw DMI tuple still gates calibration.
     def usable(label):
-        return "" if label.casefold() in {"default string", "system product name", "base board product name",
-                                           "system manufacturer", "base board manufacturer"} else memory_label(label)
+        label = memory_label(label)
+        if label.lower().replace(".", "") in {
+                "to be filled by oem", "default string", "system product name", "system manufacturer",
+                "base board product name", "base board manufacturer", "baseboard product name", "baseboard manufacturer"}:
+            return ""
+        return label
     vendor = usable(identity[0]) or usable(read_text(dmi / "sys_vendor"))
     product = usable(identity[1]) or usable(read_text(dmi / "product_name"))
+    if product.lower().startswith(vendor.lower() + " "):
+        return product
     return clean(f"{vendor} {product}")
+
+
+def board_monitor(root, driver, device, slot):
+    # This exact hwmon provider is an onboard, DMI-matched USB device.
+    # Let the kernel choose the board-specific offsets, not the USB product ID.
+    if driver == "msi_mystic_light":
+        return True
+    # The NCT6694 is itself a USB multifunction Super I/O. Require the
+    # hwmon child, not a peripheral on the chip's downstream I2C bus.
+    parts = device.relative_to(root).parts
+    if "power_supply" in parts:
+        return False
+    if any(re.fullmatch(r"usb[0-9]+", part) for part in parts):
+        return (driver == "nct6694" and resolved_under(device / "driver", root)
+                == root / "bus/platform/drivers/nct6694-hwmon")
+    bus = ""
+    if slot:
+        parent = next(p for p in (device, *device.parents) if p.name == slot)
+        bus = read_text(parent / "class").lower() if parent.is_relative_to(root) else ""
+        if not re.fullmatch(r"0x(?:060[01]|0c05|1180|0880)[0-9a-f]{2}", bus):
+            return False
+    if driver in BOARD_DRIVERS or re.fullmatch(r"it8[67][0-9]{2}[ef]?", driver) or BOARD_THERMAL.fullmatch(driver):
+        return True
+    if driver in SHARED_MONITORS:
+        return bus.startswith("0x0c05") or device.parent == root / "devices/platform"
+    # Some vendor kernels publish a different chip name. Require the actual
+    # bound platform driver, never a substring of the device path or DMI.
+    bound = resolved_under(device / "driver", root)
+    if bound is None:
+        return False
+    if bound.parent == root / "bus/i2c/drivers":
+        return bus.startswith("0x0c05") and bound.name in VRM_DRIVERS
+    return bound.parent == root / "bus/platform/drivers" and bound.name.replace("-", "_") in BOARD_DRIVERS
+
+
+def hwmon_devices(root):
+    """Index by the directory owning the ABI to coalesce class aliases."""
+    chips = {}
+    for entry in entries(root / "class/hwmon"):
+        if not re.fullmatch(r"hwmon[0-9]+", entry.name):
+            continue
+        path = resolved_under(entry, root)
+        if path is None or path in chips:
+            continue
+        device = resolved_under(path / "device", root)
+        if not device:
+            if path.parent == root / "class/hwmon":
+                device = path
+            else:
+                # NVMe can place hwmonN directly under the device.
+                device = path.parent.parent if path.parent.name == "hwmon" else path.parent
+        if device == root or not device.is_relative_to(root):
+            continue
+        # hwmon_device_register() leaves name and all readings on the physical
+        # device. Never mix those files into a named modern class device.
+        if not (path / "name").exists():
+            path = device
+        name = read_text(path / "name")
+        if name:
+            chips[path] = (name, device)
+    return chips
 
 
 def reported_clocks(path):
@@ -1057,6 +1900,233 @@ def add_power_totals(power, hardware):
         power.append(system)
 
 
+def cpu_fields(path):
+    """Keep x86 identifiers in the same processor record, separate from the brand."""
+    fields = {}
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(65536).decode("utf-8", errors="replace")
+    except OSError:
+        return fields
+    for line in itertools.islice(data.splitlines(), 128):
+        key, sep, value = line.partition(":")
+        key = key.strip()
+        if "vendor_id" in fields and (not line.strip() or key == "processor"):
+            break
+        if sep:
+            fields.setdefault(key, value.strip())
+    return fields
+
+
+# Only advertise extensions reported by Linux, not inferred from a model number.
+CPU_FEATURES = {
+    "mmx": "MMX", "sse": "SSE", "sse2": "SSE2", "pni": "SSE3",
+    "ssse3": "SSSE3", "sse4_1": "SSE4.1", "sse4_2": "SSE4.2", "sse4a": "SSE4A",
+    "aes": "AES", "pclmulqdq": "PCLMULQDQ", "avx": "AVX", "avx2": "AVX2",
+    "avx512f": "AVX-512F", "avx512bw": "AVX-512BW", "avx512vl": "AVX-512VL", "avx512_vnni": "AVX-512VNNI",
+    "avx_vnni": "AVX-VNNI", "fma": "FMA", "fma4": "FMA4", "f16c": "F16C",
+    "bmi1": "BMI1", "bmi2": "BMI2", "sha_ni": "SHA", "amx_tile": "AMX-TILE",
+    "vmx": "VT-x", "svm": "AMD-V", "lm": "x86-64",
+}
+
+
+def cpu_number(raw, maximum=999999):
+    if re.fullmatch(r"[0-9]{1,6}", raw) and int(raw) <= maximum:
+        return int(raw)
+
+
+def cpu_records(path):
+    fields = None
+    for line in read_text(path, 16 << 20).splitlines():
+        key, sep, value = line.partition(":")
+        key = key.strip()
+        if not line.strip() or key == "processor":
+            if fields is not None:
+                yield fields
+            fields = {} if key == "processor" else None
+        if sep and fields is not None:
+            fields.setdefault(key, value.strip())
+    if fields is not None:
+        yield fields
+
+
+def cpu_caches(base, online, members):
+    # Each index is repeated under every sibling. A level alone cannot identify
+    # an instance: hybrid cores and multiple dies can have different geometries.
+    seen, counts = set(), {}
+    for n in sorted(members):
+        for entry in entries(base / f"cpu{n}/cache")[:32]:
+            if not re.fullmatch(r"index[0-9]{1,3}", entry.name) or not resolved_under(entry, base):
+                continue
+            level = cpu_number(read_text(entry / "level"), 8)
+            kind = read_text(entry / "type")
+            if not level or kind not in ("Instruction", "Data", "Unified"):
+                continue
+            sharing = frozenset(cpu_numbers(read_text(entry / "shared_cpu_list", 4096))) & online
+            key = level, kind, sharing
+            if n not in sharing or not sharing <= members or key in seen:
+                continue
+            match = re.fullmatch(r"([0-9]{1,9})([KMG])", read_text(entry / "size"))
+            if not match:
+                continue
+            size = int(match[1]) << (10 * "KMG".index(match[2]))
+            if not 1 <= size <= 1 << 30:
+                continue
+            ways = cpu_number(read_text(entry / "ways_of_associativity"), 65536) or 0
+            line = cpu_number(read_text(entry / "coherency_line_size"), 65536) or 0
+            shape = level, kind, size, ways, line, len(sharing)
+            seen.add(key)
+            counts[shape] = counts.get(shape, 0) + 1
+    return [dict(level=level, type=kind, sizeKiB=size, ways=ways or None, lineBytes=line or None,
+                 sharedThreads=sharing, count=count)
+            for (level, kind, size, ways, line, sharing), count in sorted(counts.items())[:32]]
+
+
+def cpu_packages(sysfs, cpuinfo):
+    base = sysfs / "devices/system/cpu"
+    online = set(cpu_numbers(read_text(base / "online", 4096) or read_text(base / "present", 4096)))
+    records = {}
+    for fields in cpu_records(cpuinfo):
+        n = cpu_number(fields.get("processor", ""))
+        if n is not None and len(records) < 4096:
+            records.setdefault(n, fields)
+    if not online:
+        online = set(records)
+    packages = {}
+    for n in sorted(online):
+        path = base / f"cpu{n}/topology"
+        fields = records.get(n, {})
+        socket = cpu_number(read_text(path / "physical_package_id") or fields.get("physical id", ""))
+        if socket is None:
+            continue
+        die = cpu_number(read_text(path / "die_id"))
+        core = cpu_number(read_text(path / "core_id") or fields.get("core id", ""))
+        packages.setdefault(socket, {})[n] = (die, core)
+    result = []
+    for socket, topology in sorted(packages.items())[:64]:
+        fields = next((records[n] for n in topology if n in records), {})
+        dies = {d for d, _ in topology.values()}
+        cores = set(topology.values())
+        flags = set(fields.get("flags", "").split())
+        microcode = fields.get("microcode", "")
+        result.append(dict(socket=socket, name=clean(fields.get("model name", "")),
+                           vendor=clean(fields.get("vendor_id", ""), 32),
+                           family=cpu_number(fields.get("cpu family", ""), 270),
+                           model=cpu_number(fields.get("model", ""), 255),
+                           stepping=cpu_number(fields.get("stepping", ""), 15),
+                           microcode=microcode if re.fullmatch(r"0x[0-9a-fA-F]{1,16}", microcode) else "",
+                           features=[v for k, v in CPU_FEATURES.items() if k in flags],
+                           threads=len(topology), dies=len(dies) if None not in dies else None,
+                           cores=len(cores) if all(c is not None for _, c in cores) else None,
+                           caches=cpu_caches(base, online, set(topology))))
+    return result
+
+
+def cpu_identity(fields):
+    brand = clean(fields.get("model name") or fields.get("Processor") or fields.get("Hardware", ""))
+    vendor = fields.get("vendor_id")
+    fallback = {"GenuineIntel": "Intel CPU", "AuthenticAMD": "AMD CPU"}.get(vendor)
+
+    def number(key, maximum):
+        raw = fields.get(key, "")
+        if re.fullmatch(r"[0-9]{1,3}", raw) and int(raw) <= maximum:
+            return int(raw)
+
+    family, model, stepping = number("cpu family", 270), number("model", 255), number("stepping", 15)
+    if not fallback or family is None or model is None:
+        return brand
+    suffix = f" · {vendor} family {family} model {model}"
+    if stepping is not None:
+        suffix += f" stepping {stepping}"
+    # Leave room for a six-digit physical package prefix on multi-socket hosts.
+    return (brand or fallback)[:99 - len(suffix)].rstrip() + suffix
+
+
+def pci_device_names(system, wanted):
+    """Read only device names under their own vendor, never subsystem/board lines."""
+    names = {}
+    for directory in ("usr/share/hwdata", "usr/share/misc", "usr/share", "var/lib/pciutils"):
+        database = read_text(system / directory / "pci.ids", 4 << 20)
+        if not database:
+            continue
+        vendor = ""
+        for line in database.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith("\t"):
+                vendor = line[:4].lower() if line[4:5] == " " else ""
+            elif line[5:6] == " " and not line.startswith("\t\t"):
+                key = f"{vendor}:{line[1:5].lower()}"
+                if key in wanted:
+                    names[key] = clean(line[6:240])
+        break
+    return names
+
+
+# Conservative shared families for common bridges on systems without hwdata.
+PCI_FAMILIES = {
+    "1022:1100": "K8 HyperTransport", "1022:1101": "K8 Address Map",
+    "1022:1102": "K8 DRAM Controller", "1022:1103": "K8 Miscellaneous Control",
+    "8086:1a30": "845 (Brookdale) host bridge", "8086:2560": "845G/GL/GE/PE MCH",
+    "8086:2570": "865G/PE/P MCH", "8086:2578": "875P/E7210 MCH",
+    "8086:2440": "82801BA LPC", "8086:2480": "82801CA LPC",
+    "8086:24c0": "ICH4/ICH4-L LPC", "8086:24cc": "ICH4-M LPC",
+    "8086:24d0": "ICH5/ICH5R LPC", "8086:24dc": "ICH5 LPC",
+    "8086:2443": "82801BA/BAM SMBus", "8086:2483": "82801CA/CAM SMBus",
+    "8086:24c3": "ICH4/ICH4-L/ICH4-M SMBus", "8086:24d3": "ICH5/ICH5R SMBus",
+    "8086:27b8": "ICH7 LPC", "8086:2810": "ICH8/R LPC", "8086:29a0": "P965/G965 MCH",
+    "8086:1d40": "C600/X79 LPC", "8086:1d41": "C600/X79 LPC", "8086:1d22": "C600/X79 SMBus",
+    "8086:0e00": "Xeon E7 v2/Xeon E5 v2/Core i7 DMI2", "8086:8d22": "C610/X99 SMBus",
+    "8086:7a84": "Z690 eSPI", "8086:7a04": "Z790 eSPI", "1002:438d": "SB600 LPC",
+    "1002:439d": "SB7x0/SB8x0/SB9x0 LPC", "1002:4385": "SBx00 SMBus",
+    "1022:780b": "FCH SMBus", "1022:780e": "FCH LPC", "1022:790b": "FCH SMBus",
+    "1022:790e": "FCH LPC", "1022:1450": "Family 17h (00h-0fh) Root Complex",
+    "1022:1480": "Starship/Matisse Root Complex", "1022:14d8": "Raphael/Granite Ridge Root Complex",
+}
+
+
+def platform_identity(sysfs):
+    """Representative PCI functions in BDF order, not a retail chipset or DIMM inference."""
+    devices = {}
+    roles = {"0601": "ISA bridge", "0c05": "SMBus", "0600": "host bridge"}
+    for path in entries(sysfs / "bus/pci/devices"):
+        if not PCI.fullmatch(path.name) or int(path.name[8:10], 16) > 31 or not resolved_under(path, sysfs):
+            continue
+        code = read_text(path / "class").lower()
+        role = roles.get(code[2:6])
+        if not role or role in devices or not re.fullmatch(r"0x[0-9a-f]{6}", code):
+            continue
+        vendor = read_text(path / "vendor").lower()
+        device = read_text(path / "device").lower()
+        if vendor in ("0x8086", "0x1022", "0x1002") and re.fullmatch(r"0x[0-9a-f]{4}", device) and device != "0xffff":
+            devices[role] = f"{vendor[2:]}:{device[2:]}"
+    if not devices:
+        return "", ""
+    system = sysfs.parent if sysfs.name == "sys" else sysfs
+    names = pci_device_names(system, set(devices.values()))
+
+    def describe(role):
+        key = devices[role]
+        brand = "Intel" if key.startswith("8086:") else "AMD"
+        fallback = "C610/X99 LPC" if key.startswith("8086:8d4") else PCI_FAMILIES.get(key, role)
+        title = names.get(key) or fallback
+        return clean(f"{brand} {title}", 54).rstrip() + f" [{key}]"
+
+    primary = next(role for role in roles.values() if role in devices)
+    extra = []
+    if "host bridge" in devices and primary != "host bridge":
+        extra.append(describe("host bridge"))
+    if primary == "ISA bridge" and "SMBus" in devices:
+        extra.append(f"SMBus [{devices['SMBus']}]")
+    return describe(primary), " · ".join(extra)
+
+
+def with_identity(title, suffix):
+    if not suffix or not title:
+        return title or suffix
+    return title[:117 - len(suffix)].rstrip() + " · " + suffix
+
+
 class Collector:
     def __init__(self, sysfs=Path("/sys"), clock=time.monotonic):
         self.sysfs = Path(sysfs).resolve()
@@ -1065,9 +2135,14 @@ class Collector:
         self.rapl_cache = RAPL_CACHE if self.sysfs == Path("/sys") else None
         self.energy = {}
         self.hwmon_energy = {}
-        self.cpuinfo = None
-        self.cpu = ""
-        self.base_ratio = None
+        system = self.sysfs.parent if self.sysfs.name == "sys" else self.sysfs
+        runtime = Path("/run/user") / str(os.geteuid()) if self.sysfs == Path("/sys") else system / "run"
+        self.bmc_cache = runtime / "hwinfo-bmc/sensors.json"
+        self.cpuinfo = system / "proc/cpuinfo"
+        fields = cpu_fields(self.cpuinfo)
+        self.cpu = cpu_identity(fields)
+        self.cpu_packages = cpu_packages(self.sysfs, self.cpuinfo)
+        self.base_ratio = base_ratio({k: clean(v) for k, v in fields.items()})
         self.amd_names = {}
         self.nvidia_query = None
         self.nvidia_power_query = None
@@ -1077,20 +2152,10 @@ class Collector:
                 self.nvidia_query = nvidia_query
                 self.nvidia_power_query = lambda: nvidia_query(NVIDIA_POWER_FIELDS)
             self.amd_names = amdgpu_names(Path("/usr/share/libdrm/amdgpu.ids"))
-            fields = {}
-            self.cpuinfo = Path("/proc/cpuinfo")
-            try:
-                with self.cpuinfo.open(encoding="utf-8", errors="replace") as handle:
-                    for line in itertools.islice(handle, 128):
-                        key, _, value = line.partition(":")
-                        fields.setdefault(key.strip(), clean(value))
-            except OSError:
-                pass
-            self.cpu = fields.get("model name") or fields.get("Processor") or fields.get("Hardware", "")
-            self.base_ratio = base_ratio(fields)
         dmi = self.sysfs / "class/dmi/id"
         self.board_id = tuple(read_text(dmi / key) for key in ("board_vendor", "board_name", "board_version"))
         self.board = board_name(dmi, self.board_id) or clean(read_text(self.sysfs / "firmware/devicetree/base/model"))
+        self.chipset, self.bridges = platform_identity(self.sysfs)
 
     def hwmon_group(self, chip, device):
         slot = pci_slot(device)
@@ -1102,12 +2167,12 @@ class Collector:
             return make_group(f"gpu:{slot}" if slot else key, "gpu", name or chip, tag)
         if driver in CPU_DRIVERS or CPU_THERMAL.fullmatch(driver):
             return make_group(key, "cpu", self.cpu or chip, tag)
-        if driver.startswith(BOARD_PREFIXES) or BOARD_THERMAL.fullmatch(driver):
-            return make_group(key, "board", self.board or chip, tag)
         if driver in ("mpt2sas", "mpt3sas", "mpi3mr"):
             return make_group(key, "storage", "SAS controller", tag)
         if chip in ("nvme", "drivetemp"):
             return make_group(key, "storage", read_text(device / "model") or chip, tag)
+        if board_monitor(self.sysfs, driver, device, slot):
+            return make_group(key, "board", self.board or chip, tag)
         return make_group(key, "other", chip, tag)
 
     def hwmon_sample(self, files, chip, feature, stem, variants, kernel_label, read, profile=None):
@@ -1121,7 +2186,8 @@ class Collector:
         for suffix in variants:
             filename = f"{stem}_{suffix}"
             raw, status = read(files[filename])
-            method = "raw" if kind == "voltage" and not label else ("driver_avg" if suffix == "average" else "reading")
+            unmapped = kind == "voltage" and (not label or RAW_PIN.fullmatch(label))
+            method = "raw" if unmapped else ("driver_avg" if suffix == "average" else "reading")
             row = sample(filename, label or stem, kind, None if raw is None else raw / divisor,
                          method, f"{chip}/{filename}", status)
             if profile and suffix == "input":
@@ -1185,43 +2251,40 @@ class Collector:
                                            f"{chip}/{name}", status))
 
     def hwmon(self, supplies):
-        chips = {}
-        for entry in entries(self.sysfs / "class/hwmon"):
-            if not re.fullmatch(r"hwmon\d+", entry.name):
-                continue
-            path = resolved_under(entry, self.sysfs)
-            if path is None or path in chips:
-                continue
-            chips[path] = read_text(path / "name")
-        ms7883 = self.board_id == MS7883_BOARD and list(chips.values()).count("nct6792") == 1
+        chips = hwmon_devices(self.sysfs)
+        ms7883 = self.board_id == MS7883_BOARD and sum(name == "nct6792" for name, _ in chips.values()) == 1
         used_groups = set()
         next_energy = {}
         cpu = make_group("cpu:board", "cpu", self.cpu or "CPU", "Motherboard sensors")
         memory = make_group("memory:dram", "memory", "Memory / DIMMs", "System DRAM")
-        for path, name in chips.items():
+        for path, (name, device) in chips.items():
             chip = clean(name, 48)
-            if not chip:
-                continue
-            device = path.parent.parent if path.parent.name == "hwmon" else path.parent
-            # Some layouts (e.g. NVMe) place hwmonN directly under the device.
-            if path.parent == self.sysfs / "class/hwmon":
-                device = path
-            device = resolved_under(path / "device", self.sysfs) or device
-            if device == self.sysfs or not device.is_relative_to(self.sysfs):
-                continue
-            if device in supplies:
+            if not chip or device in supplies:
                 continue  # power_supply exports the same channels with clearer semantics.
-            profiled = (ms7883 and name == "nct6792" and resolved_under(device / "driver", self.sysfs)
-                        == self.sysfs / "bus/platform/drivers/nct6775")
             group = self.hwmon_group(chip, device)
+            profiled = (ms7883 and name == "nct6792" and path != device and group["kind"] == "board"
+                        and resolved_under(device / "driver", self.sysfs) == self.sysfs / "bus/platform/drivers/nct6775")
             sleeping = group["kind"] == "gpu" and sleeping_gpu(device)
 
+            files = {item.name: item for item in entries(path)}
+
             def read(file):
-                return (None, "sleeping") if sleeping else read_int(file)
+                if sleeping:
+                    return None, "sleeping"
+                stem, _, suffix = file.name.partition("_")
+                # A threshold alarm can accompany a real measurement. A fault
+                # or disabled sensor cannot, even if the input returns zero.
+                if suffix in ("input", "average"):
+                    for flag, healthy, reason in (("enable", 1, "disabled"), ("fault", 0, "fault")):
+                        attr = files.get(f"{stem}_{flag}")
+                        if attr:
+                            value, status = read_int(attr)
+                            if value != healthy:
+                                return None, status or (reason if value in (0, 1) else "unavailable")
+                return read_int(file)
 
             if group["id"] in used_groups:
                 group["id"] += f":{path.name}"
-            files = {item.name: item for item in entries(path)}
             candidates = {}
             for filename, item in files.items():
                 match = HWMON.fullmatch(filename)
@@ -1244,10 +2307,13 @@ class Collector:
                 dimm_temp = chip in DIMM_TEMP_DRIVERS and feature == "temp"
                 # System memory needs an explicit board label or an admitted board profile.
                 # An unlabeled input, bare VTT, or GPU memory is not a DIMM rail.
-                dram = group["kind"] == "board" and (DRAM_LABEL.match(kernel_label) or (
-                    row is not None and row["method"] == "hwinfo_profile" and row["id"] in MS7883_DRAM_INPUTS))
+                dram = (group["kind"] == "board" and feature in ("in", "curr", "power", "temp") and (
+                    DRAM_LABEL.match(kernel_label) or (feature == "temp" and BOARD_DIMM_TEMP.fullmatch(kernel_label)) or
+                    (row is not None and row["method"] == "hwinfo_profile" and row["id"] in MS7883_DRAM_INPUTS)))
                 processor = (group["kind"] == "board" and feature in ("in", "curr", "power", "temp")
-                             and CPU_LABEL.fullmatch(kernel_label))
+                             and (CPU_LABEL.fullmatch(kernel_label)
+                                  or (feature == "in" and CPU_RAIL.fullmatch(kernel_label))
+                                  or (feature == "curr" and kernel_label.lower() == "cpu vrm output current")))
                 rows = memory_rows if dimm_temp or dram else cpu_rows if processor else group["sensors"]
                 if row is not None:
                     if dimm_temp:
@@ -1685,11 +2751,16 @@ class Collector:
                 supplies[entry.name] = path
         power, hardware = list(self.powercap()), list(self.hwmon(seen))
         hardware.extend(list(self.thermal_zones(hardware)))
-        if self.board and not any(g["kind"] == "board" for g in hardware):
+        if (self.board or self.chipset) and not any(g["kind"] == "board" for g in hardware):
             board = make_group("board:identity", "board", self.board, "Motherboard")
             board["sensors"].append(sample("board/telemetry", "Board telemetry", "availability", None,
                                             "reading", "hwmon / thermal"))
             hardware.append(board)
+        if self.chipset:
+            for group in hardware:
+                if group["kind"] == "board":
+                    group["label"] = with_identity(group["label"], self.chipset)
+                    group["detail"] = with_identity(group["detail"], self.bridges)
         graphics(self, hardware)
         add_power_totals(power, hardware)
         packages = [group for group in power if re.fullmatch(r"CPU package [0-9]+", group["label"])]
@@ -1701,11 +2772,19 @@ class Collector:
         clocks = self.cpu_frequencies(combined_cpu, power, hardware)
         if clocks:
             hardware.append(clocks)
+        # Package titles are join keys until topology and power grouping finish.
+        for package in packages:
+            if self.cpu and package["kind"] == "cpu_power":
+                package["label"] = clean(f"{package['label']} · {self.cpu}")
         if self.cpu and not any(g["kind"] in ("cpu", "cpu_power") and g["sensors"] for g in power + hardware):
             cpu = make_group("cpu:identity", "cpu", self.cpu, "CPU")
             cpu["sensors"].append(sample("cpu/telemetry", "CPU telemetry", "availability", None,
                                           "reading", "hwmon / thermal / CPUFreq"))
             hardware.append(cpu)
+        # Only after local topology, domain joins and totals are complete.
+        remote = bmc_group(self.bmc_cache, self.boot_ms())
+        if remote:
+            hardware.append(remote)
         groups = sorted((group for group in itertools.chain(power, hardware, self.power_supplies(supplies))
                          if group["sensors"]), key=lambda group: (GROUP_ORDER[group["kind"]], group["id"]))
         count = 0
@@ -1718,8 +2797,12 @@ class Collector:
                                                            natural(row["id"])))
             count += min(available, len(rows))
             kept.append({**group, "sensors": rows[:available]})
-        return {"version": VERSION, "groups": kept, "truncated": len(kept) != len(groups)
-                or count != sum(len(group["sensors"]) for group in groups)}
+        result = {"version": VERSION, "groups": kept,
+                  "truncated": len(kept) != len(groups)
+                  or count != sum(len(group["sensors"]) for group in groups)}
+        if self.cpu_packages:
+            result["cpuPackages"] = self.cpu_packages
+        return result
 
 
 def main():

@@ -18,6 +18,54 @@ function data(value, options = {}) {
 const empty = Object.create(null);
 const plain = (obj) => JSON.parse(JSON.stringify(obj));
 
+test("hwmon faults and disabled inputs do not enter history or hide other sensors", () => {
+  const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"));
+  for (const status of ["fault", "disabled"]) {
+    const report = data(null, { status, kind: "temperature" });
+    report.groups[0].sensors.push({ ...report.groups[0].sensors[0], id: "fan1", kind: "fan", value: 0, status: "" });
+    const snap = model.snapshot(JSON.stringify(report));
+    assert.ok(snap);
+    const stats = model.sampleStats(snap, empty, 1);
+    const [, missing, stopped] = model.table(snap, stats, {}, "all", false);
+    assert.equal(missing.hasCurrent, false);
+    assert.equal(missing.hasStats, false);
+    assert.equal(missing.status, status);
+    assert.ok(strings["status." + status]);
+    assert.ok(stopped.hasCurrent && stopped.hasStats && stopped.reading === 0);
+    report.groups[0].sensors[0].value = 127;
+    assert.equal(model.snapshot(JSON.stringify(report)), null);
+  }
+});
+
+test("BMC frames stay outside local devices, preserve units and count a remote sample only once", () => {
+  const raw = data(312.4, { method: "bmc", sampleMs: 101, source: "Redfish" });
+  raw.groups[0].kind = "bmc";
+  const parse = () => model.snapshot(JSON.stringify(raw));
+  const valid = parse();
+  assert.ok(valid);
+  const stats = model.sampleStats(valid, model.sampleStats(valid, empty, 1), 2);
+  assert.equal(Object.values(stats)[0].count, 1);
+  const rows = view => model.table(valid, stats, {}, view, false);
+  assert.equal(rows("cpu").length + rows("memory").length + rows("graphics").length, 0);
+  assert.equal(rows("electrical")[1].unit, "W");
+  const r = raw.groups[0].sensors[0];
+  for (const kind of ["temperature", "fan", "percent", "voltage", "current"]) {
+    Object.assign(r, { kind, value: 0 });
+    assert.ok(parse());
+  }
+  assert.equal(parse().groups[0].sensors[0].value, 0);
+  r.kind = "cpu_clock";
+  r.value = 1000;
+  assert.equal(parse(), null);
+  Object.assign(r, { kind: "fan", value: null, status: "unavailable" });
+  assert.ok(parse());
+  delete r.sampleMs;
+  assert.equal(parse(), null);
+  r.sampleMs = 101;
+  raw.groups[0].kind = "cpu";
+  assert.equal(parse(), null);
+});
+
 test("missing power and inventory have source-specific explanations", () => {
   const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"));
   for (const [status, source, method, key] of [
@@ -373,6 +421,39 @@ test("active timings are validated strictly", () => {
   ]) assert.equal(parse(bad), null, JSON.stringify(bad)?.slice(0, 160));
 });
 
+test("DDR1 PCI sources keep half-cycle CAS, node identities and separate controller modes", () => {
+  const timings = {CL:2.5, tRCD:3, tRP:3, tRAS:8, tRC:11, tRFC:14, tRRD:3, tWR:3, tWTR:2, tRWT:4,
+    tCWL:1, CR:2, IdleLimit:32};
+  const modes = {Idle:"dynamic", MemClk:"200 MHz", Tref:"7.8 us @ 200 MHz", AsyncLat:"7 ns", RdPreamble:"5.5 ns"};
+  const set = {channels:["00:18.2", "00:1f.2"], timings, modes, chips:{}, below:{}};
+  const intel = {channels:["00:00.0"], timings:{CL:1.5, tRCD:3, tRP:2, tRAS:5},
+    modes:{Idle:"64 cycles", Tref:"7.8 us", tRASmax:"120 us"}, chips:{}, below:{}};
+  const parse = (source, s, extra={}, type="DDR") => model.memory(inventory({firmware:true, modules:[{...dimm, type}],
+    spd:[], spdUnreadable:0, controller:{...noController, source, type:"DDR1", status:"", sets:[s], ...extra}}));
+  for (const [source, good, primary] of [["amd_k8", set, "2.5-3-3-8"], ["intel_845", intel, "1.5-3-2-5"]]) {
+    const data = parse(source, good);
+    assert.ok(data, source);
+    assert.deepEqual(plain(data.controller.sets), [good]);
+    assert.equal(model.primaryTimings(data.controller.sets[0]), primary);
+    assert.ok(parse(source, good, {}, "DDR1"));
+    assert.equal(parse(source, good, {}, "DDR2"), null);
+    for (const extra of [{type:"DDR2"}, {grade:200}, {scrambling:true}, {sets:[good,good]}])
+      assert.equal(parse(source, good, extra), null);
+    for (const bad of [{channels:["A"]}, {channels:["00:17.2"]}, {chips:{tWR:3}}, {below:{tRC:12}}, {modes:{}},
+        {modes:{...good.modes, Tref:"arbitrary"}}, {timings:{...good.timings, CLx2:5}}, {timings:{...good.timings, CL:2.25}},
+        {timings:{...good.timings, CL:"2.5"}}, {timings:{...good.timings, tRP:2.5}}])
+      assert.equal(parse(source, {...good,...bad}), null);
+  }
+  assert.equal(parse("amd_k8", intel), null);
+  assert.equal(parse("intel_845", set), null);
+  assert.equal(parse("amd_k8", {...set, timings:{...timings, CL:1.5}}), null);
+  assert.equal(model.otherTimings(set).length, 9);
+  assert.match(model.modeSummary(set), /RdPreamble=5\.5 ns/);
+  const en = require("../i18n/en.json");
+  assert.match(en["controller.k8"], /AMD K8.*PCI/);
+  assert.match(en["controller.i845"], /Intel 845.*PCI/);
+});
+
 test("active timings lead with the usual four and list every other one once", () => {
   assert.equal(model.primaryTimings(active), "10-11-12-13");
   const rest = plain(model.otherTimings(active));
@@ -419,4 +500,160 @@ test("Memory summarizes the inventory independently of live sensors", () => {
   const mixed = { ...same, modules: [dimm, { ...dimm, type: "DDR5", configuredMts: 4800 }] };
   assert.deepEqual(plain(model.memorySummary(mixed)), { count: 2, mib: 32768, type: "", configuredMts: 0 });
   assert.equal(model.timings(eeprom.profiles[0]), "16-18-18-36");
+});
+
+test("stored SPD secondary timings are bounded by generation and formatted separately", () => {
+  const parse = (type, profiles) => model.memory(inventory({ firmware: false, modules: [], spdUnreadable: 0,
+    controller: noController, spd: [{ ...eeprom, type, profiles }] }));
+  const [xmp, base] = eeprom.profiles;
+  const d4 = { ...base, secondary: { tRFC1: 560, tRRD_S: 7, tFAW: 34 } };
+  assert.ok(parse("DDR4", [xmp, d4]));
+  assert.equal(model.timings(d4), "22-22-22-52");
+  assert.equal(model.spdSecondary(d4), "tFAW=34 · tRFC1=560 · tRRD_S=7");
+  assert.equal(model.spdSecondary(base), "");
+  assert.ok(parse("DDR2", [{ ...base, rate: 667, secondary: { tRFC: 87, tWR: 5 } }]));
+  assert.ok(parse("DDR3", [{ ...xmp, rate: 1600, secondary: { tCWL: 8, tRC: 33 } }]));
+  assert.ok(parse("DDR5", [1, 2, 3].map(number => ({ ...xmp, number, rate: 6000, secondary: { CR: 2 } }))
+    .concat({ ...base, rate: 4800, secondary: { tRFCsb: 312, tCCD_M_WR: 8, tRFC1_dlr: 96 } })));
+  for (const secondary of [null, [], {}, { tRC: 0 }, { tRC: 1.25 }, { tRC: "20" }, { tRFC1: 8193 },
+                           { tREFI: 7000 }, { serial: 42 }, { tRFCsb: 312 }, { CL: 16 }])
+    assert.equal(parse("DDR4", [{ ...base, secondary }]), null);
+  assert.equal(parse("DDR4", [{ ...xmp, secondary: { tWR: 12 } }]), null);
+  assert.equal(parse("DDR2", [{ ...xmp, rate: 667 }]), null);
+  assert.equal(parse("DDR5", [{ ...xmp, number: 4 }]), null);
+  assert.equal(parse("DDR5", [{ ...xmp, secondary: { CR: 4 } }]), null);
+});
+
+test("DDR1 SPD keeps three JEDEC clock points and only CAS may use half cycles", () => {
+  const parse = (profiles, type = "DDR1") => model.memory(inventory({ firmware: false, modules: [], spdUnreadable: 0,
+    controller: noController, spd: [{ ...eeprom, type, profiles }] }));
+  const top = { kind: "jedec", number: 0, rate: 333, cycles: [2.5, 3, 3, 7], mv: 2500,
+                secondary: { tRC: 10, tRFC: 13, tRRD: 2 } };
+  const middle = { kind: "jedec", number: 0, rate: 267, cycles: [2, 3, 2, 6], mv: 2500 };
+  const low = { ...middle, rate: 200, cycles: [1.5, 2, 2, 4] };
+  const points = [top, middle, low];
+  const result = parse(points);
+  assert.ok(result);
+  assert.deepEqual(plain(result.spd[0].profiles), points);
+  assert.deepEqual(plain(result.controller), noController);
+  assert.equal(model.timings(result.spd[0].profiles[0]), "2.5-3-3-7");
+  assert.equal(model.spdSecondary(top), "tRC=10 · tRFC=13 · tRRD=2");
+  assert.ok(parse([top, low])); // missing CL X-0.5 must not shift X-1
+  assert.ok(parse([{ ...middle, rate: 126, cycles: [1, 1, 1, 3] }]));
+  assert.ok(parse([{ ...middle, rate: 667, cycles: [4, 6, 5, 14] }]));
+  assert.ok(parse([{ ...middle, rate: 667, cycles: [4, 22, 22, 85], secondary: { tRRD: 22, tRC: 85, tRFC: 85 } }]));
+  for (const points of [[top, top], [middle, top], [top, low, middle], [top, { ...low, cycles: [1, 2, 2, 4] }],
+                        [top, middle, low, { ...low, cycles: [1, 2, 2, 4] }]]) assert.equal(parse(points), null);
+  for (const patch of [{ kind: "xmp", number: 1 }, { kind: "expo", number: 1 }, { number: 1 }, { mv: 1800 },
+                       { rate: 125 }, { rate: 668 }, { cycles: [2, 2.5, 2, 4] }, { cycles: [2, 2, 2, 0] },
+                       { cycles: [2, 23, 2, 4] }, { cycles: [2, 2, 2, 86] }, { secondary: { tRFC: 86 } },
+                       { secondary: { tWR: 1 } }, { secondary: { tRFC1: 12 } }, { secondary: { tRRD: 1.5 } }])
+    assert.equal(parse([{ ...middle, ...patch }]), null, JSON.stringify(patch));
+  for (const cl of [0.5, 1.25, 4.5, "2.5", true, null])
+    assert.equal(parse([{ ...middle, cycles: [cl, 3, 3, 7] }]), null);
+  assert.equal(parse([top], "DDR"), null);
+  for (const type of ["DDR2", "DDR3", "DDR4", "DDR5"]) {
+    const base = { ...middle, rate: 800 };
+    assert.ok(parse([base], type));
+    assert.equal(parse([{ ...base, cycles: top.cycles }], type), null);
+    assert.equal(parse([base, { ...base, cycles: [1, 2, 2, 4] }], type), null);
+  }
+});
+
+test("legacy SPD shows DDR2 and DDR3 without treating a profile as controller data", () => {
+  const parse = (type, rate) => model.memory(inventory({ firmware: false, modules: [], spdUnreadable: 0,
+    controller: noController, spd: [{ ...eeprom, type, profiles: [{ ...eeprom.profiles[1], rate }] }] }));
+  assert.ok(parse("DDR2", 400));
+  assert.ok(parse("DDR3", 1333));
+  assert.equal(parse("DDR4", 400), null);
+  assert.equal(parse("DDR2", 100), null);
+});
+
+test("Xeon DDR3 accepts only its own timing fields and no DDR4 minima or MR0", () => {
+  const timings = {CL:9, tRCD:9, tRP:9, tRAS:24, CR:2, tCWL:7, tRFC:173, tREFI:5200,
+                   tWR:10, tRTP:5, tWTR:5, tRRD:5, tFAW:20, tCKE:3};
+  const good = {channels:["7f A", "ff A"], timings, chips:{}, below:{}};
+  const parse = (set, extra={}) => model.memory(inventory({firmware:false, modules:[], spd:[], spdUnreadable:0,
+    controller:{...noController, status:"", source:"xeon_ddr3", type:"DDR3", sets:[set], ...extra}}));
+  assert.ok(parse(good));
+  assert.equal(model.primaryTimings(good), "9-9-9-24");
+  assert.equal(model.otherTimings(good).length, 10);
+  assert.equal(parse(good, {grade:1600}), null);
+  assert.equal(parse(good, {type:"DDR4"}), null);
+  assert.equal(parse({...good, chips:active.chips}), null);
+  assert.equal(parse({...good, timings:{...timings, tCCD_L:6}}), null);
+  const extended = {...timings, tPRPDEN:2, tCCD:6, tRDRDDR:6, tRDRDDD:7, tWRWRDR:8, tWRWRDD:9,
+    tWRRDSR:16, tWRRDDR:15, tWRRDDD:8, tXP:3, tXPDLL:10, tCS_OE:6, tODT_OE:5, OREFNI:63,
+    tREFIx9:71680, tMOD:12, tZQoper:256, tXS:180, tXSDLL:512, tZQCS:64, tZQCSperiod:85196800,
+    tSTAB:4007, tMRD_RDIMM:8, tCKOFF:5, tMRD:4};
+  assert.ok(parse({...good, timings:extended}));
+  assert.deepEqual(plain(model.otherTimings({...good, timings:extended})).map(t => t.name).sort(),
+    Object.keys(extended).slice(4).sort());
+  const {tPRPDEN, ...v1} = extended;
+  assert.ok(parse({...good, timings:{...v1, tRDWRSR:11, tRDWRDR:9, tRDWRDD:10}}));
+  for (const bad of [{tREFIx9:130049}, {tZQCSperiod:2139029761}, {tCWL:0}, {tXS:1.5},
+                     {tMRD:-1}, {tCCD_L:7}, {CL:undefined}]) {
+    assert.equal(parse({...good, timings:{...extended, ...bad}}), null);
+  }
+});
+
+test("CoreFreq shows split read/write delay, PHY and wide refresh without inventing DDR4 values", () => {
+  const timings = {CL:30, tRCD_RD:38, tRCD_WR:36, tRP:38, tRAS:80, tREFI:120000, tPHYRDL:36, tRFCsb:210};
+  const good = {channels:["MC0:0"], timings, chips:{}, below:{}, modes:{GDM:"ON", BGS:"OFF", BGS_ALT:"OFF", PDM:"0:F:0"}};
+  const parse = (set, extra={}) => model.memory(inventory({firmware:false, modules:[], spd:[], spdUnreadable:0,
+    controller:{...noController, status:"", source:"corefreq", type:"DDR5", sets:[set], ...extra}}));
+  assert.ok(parse(good));
+  assert.equal(model.primaryTimings(good), "30-38/36-38-80");
+  assert.equal(model.modeSummary(good), "GDM=ON · BGS=OFF · BGS_ALT=OFF · PDM=0:F:0");
+  const { tRCD_WR, ...unreported } = timings;
+  assert.equal(model.primaryTimings({timings:unreported}), "30-38/—-38-80");
+  assert.equal(parse({...good, channels:["MC0:0", "MC0:0"]}), null);
+  assert.equal(parse({...good, timings:{...timings, tREFI:1048576}}), null);
+  assert.deepEqual(plain(model.otherTimings(good)).map(t => t.name).sort(), ["tPHYRDL", "tREFI", "tRFCsb"]);
+  for (const extra of [{type:"DDR4"}, {grade:3200}, {scrambling:true}, {source:"other"}]) assert.equal(parse(good, extra), null);
+  for (const change of [{channels:["bad"]}, {chips:active.chips}, {modes:{BGS:"?"}}, {timings:{...timings, seed:7}},
+                        {timings:{...timings, CL:0}}, {timings:{...timings, tRCD:38}}, {timings:{...timings, tREFI:-1}}])
+    assert.equal(parse({...good,...change}), null);
+});
+
+test("EXPO and XMP can share numbers but must not overlap physical SPD blocks", () => {
+  const parse = (type, profiles) => model.memory(inventory({ firmware: false, modules: [], spdUnreadable: 0,
+    controller: noController, spd: [{ ...eeprom, type, profiles }] }));
+  const [xmp, base] = eeprom.profiles;
+  const expo = { ...xmp, kind: "expo", rate: 6000, secondary: { tRFCsb: 390, tCCD_L_WR2: 27 } };
+  assert.ok(parse("DDR5", [xmp, { ...xmp, number: 2 }, expo, { ...expo, number: 2 }, base]));
+  assert.equal(parse("DDR5", [expo, expo]), null);
+  assert.equal(parse("DDR5", [expo, { ...xmp, number: 3 }]), null);
+  assert.equal(parse("DDR5", [{ ...expo, number: 3 }]), null);
+  assert.equal(parse("DDR5", [{ ...expo, secondary: { CR: 1 } }]), null);
+  assert.equal(parse("DDR4", [{ ...xmp, kind: "expo" }]), null);
+});
+
+test("CPU packages are bounded, grouped and independent of telemetry", () => {
+  const cache = {level: 1, type: "Data", count: 2, sizeKiB: 32, ways: 8, lineBytes: 64, sharedThreads: 2};
+  const pkg = {socket: 0, name: "Xeon", vendor: "GenuineIntel", family: 6, model: 79, stepping: 1,
+    microcode: "0xb000040", cores: 2, threads: 4, dies: 1, features: ["AVX2"], caches: [cache]};
+  const parse = cpuPackages => model.snapshot(JSON.stringify({...data(2), cpuPackages}));
+  assert.ok(parse([pkg, {...pkg, socket: 1, family: null, caches: []}]));
+  assert.equal(parse([pkg, pkg]), null);
+  for (const change of [{sizeKiB: -1}, {sharedThreads: 5}, {ways: 0}, {type: "wrong"}, {level: 0}])
+    assert.equal(parse([{...pkg, caches: [{...cache, ...change}]}]), null);
+  assert.equal(parse([{...pkg, features: ["bad\ntext"]}]), null);
+  assert.ok(model.snapshot(JSON.stringify(data(2))));
+});
+
+test("AMD UMC keeps per-CS refresh, zero timings and the active bank", () => {
+  const timings = {CL:36, tRCD_RD:34, tRCD_WR:32, tRP:34, tRAS:64, tWRRD:0, tPHYWRD:0,
+    tPOWERDOWN:3, tFAW_DLR:15, tRDPOST:0, tPRE_PD:2, tWRMPR:23, tRFC1:818, tREFSBRD:60};
+  const good = {channels:["UMC11:P2:CS0"], timings, chips:{}, below:{}, modes:{GDM:"ON"}};
+  const parse = (set, extra={}) => model.memory(inventory({firmware:false, modules:[], spd:[], spdUnreadable:0,
+    controller:{...noController, status:"", source:"amd_umc", type:"DDR5", sets:[set], ...extra}}));
+  assert.ok(parse(good));
+  assert.equal(model.modeSummary(good), "GDM=ON");
+  assert.equal(model.otherTimings(good).find(t => t.name === "tWRRD").clocks, 0);
+  for (const change of [{channels:["UMC12:P1"]}, {channels:["UMC0:P4"]}, {channels:["UMC0:P1:CS4"]},
+      {channels:["UMC1:P2:CS0", "UMC1:P2:CS0"]}, {modes:{}}, {timings:{...timings, tRFC4:32}},
+      {timings:{...timings, tRAS:0}}, {timings:{...timings, bad:1}}]) assert.equal(parse({...good,...change}), null);
+  assert.equal(parse(good, {type:"DDR3"}), null);
+  assert.equal(parse(good, {type:"DDR4"}), null);
 });

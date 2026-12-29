@@ -95,6 +95,33 @@ class InstallTest(unittest.TestCase):
         (self.home / "timer-fails").touch()
         self.assertNotEqual(self.run_installer("--sampler-only").returncode, 0)
 
+    def test_readers_only_enables_both_timers_without_a_desktop(self):
+        self.stub_system_install()
+        self.stub("omarchy", "exit 96")
+        self.stub("omarchy-shell", "exit 96")
+        result = self.run_installer("--readers-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.plugin.exists())
+        self.assertEqual(self.log.read_text().splitlines(), ["package installed", "timer activated"])
+        inactive = self.home / "memory-timer-inactive"
+        inactive.write_text("yes\n")
+        self.assertNotEqual(self.run_installer("--readers-only").returncode, 0)
+        inactive.write_text("no\n")
+        self.assertEqual(self.run_installer("--readers-only").returncode, 0)
+        self.assertFalse(self.plugin.exists())
+
+    def test_package_stages_the_unprivileged_umc_reader(self):
+        self.stub_system_install()
+        self.stub("makepkg", '''
+            [[ -s "$SRCDEST/umc-reader.c" ]] || { printf 'missing UMC source\\n' >&2; exit 1; }
+            source "$SRCDEST/PKGBUILD"
+            [[ " ${source[*]} " == *" umc-reader.c "* ]]
+            touch "$PKGDEST/$pkgname-$pkgver-$pkgrel-x86_64.pkg.tar.zst"
+        ''')
+        result = self.run_installer("--build-package", str(self.home / "archives"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_widget_only_install_enables_once_without_administrator(self):
         result = self.run_installer("--widget-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -160,8 +187,18 @@ class InstallTest(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith("OpenFile=")], [
             f"OpenFile=/sys/bus/pci/devices/0000\\x3a{bus}\\x3a{device}.{function}/config:{bus}:read-only,graceful"
             for bus in ("7f", "ff")
-            for device, functions in ((13, "2345"), (14, "0123"), (15, "01"), (16, "2345"), (17, "0123"))
-            for function in functions])
+            for device, functions in ((13, "2345"), (14, "0123"), (15, "01"), (16, "2345"), (17, "0123"), (18, "01"))
+            for function in functions] + [
+            f"OpenFile=/sys/bus/pci/devices/0000\\x3a{bus}\\x3a{device}.{function}/config:{bus}:read-only,graceful"
+            for bus in ("3f", "7f", "bf", "ff")
+            for device, functions in (("0f", "2345"), ("10", "0145"), ("1d", "2345"), ("1e", "0145"))
+            for function in functions] + [
+            f"OpenFile=/sys/bus/pci/devices/0000\\x3a00\\x3a{slot:02x}.2/config:k8-{slot:02x}:read-only,graceful"
+            for slot in range(0x18, 0x20)])
+        for unit in (lines, (ROOT / "packaging/omarchy-hwinfo-memory.timer").read_text().splitlines()):
+            self.assertEqual([line for line in unit if line.startswith("ConditionPath")], [
+                f"ConditionPathExists=|/sys/bus/pci/devices/0000:{slot}" for slot in
+                ("7f:14.0", "ff:14.0", "3f:10.0", "7f:10.0", "bf:10.0", "ff:10.0", "00:18.2")])
         self.assertEqual([line for line in lines if "Capabilit" in line],
                          ["CapabilityBoundingSet=", "AmbientCapabilities="])
         self.assertIn("User=omarchy-hwinfo", lines)

@@ -4,10 +4,11 @@ set -euo pipefail
 umask 077
 
 usage() {
-  printf '%s\n' 'Usage: bash install.sh [--widget-only | --sampler-only | --build-package DIRECTORY]' \
+  printf '%s\n' 'Usage: bash install.sh [--widget-only | --readers-only | --sampler-only | --build-package DIRECTORY]' \
     'By default, installs the Omarchy widget and its system sampler and memory timers.' \
+    '--readers-only installs the package and enables both timers without Omarchy.' \
     '--sampler-only installs the package and enables just the power/clock timer without Omarchy.' \
-    'Both system install modes require administrator authorization during setup.'
+    'All system install modes require administrator authorization during setup.'
 }
 
 fail() { printf 'hwinfo install: %s\n' "$*" >&2; exit 1; }
@@ -17,6 +18,7 @@ out=
 case ${1:-} in
   '') (( $# == 0 )) || { usage >&2; exit 2; } ;;
   --widget-only) (( $# == 1 )) || { usage >&2; exit 2; }; mode=widget ;;
+  --readers-only) (( $# == 1 )) || { usage >&2; exit 2; }; mode=readers ;;
   --sampler-only) (( $# == 1 )) || { usage >&2; exit 2; }; mode=sampler ;;
   --build-package) (( $# == 2 )) && [[ -n $2 ]] || { usage >&2; exit 2; }; mode=build; out=$2 ;;
   -h|--help) usage; exit 0 ;;
@@ -50,7 +52,7 @@ build_package() {
   work=$(mktemp -d -- "${TMPDIR:-/tmp}/omarchy-hwinfo-build.XXXXXX")
   mkdir -- "$work/packages" "$work/build" "$work/logs"
   install -m0644 -- "$root/packaging/arch/PKGBUILD" "$root/packaging/rapl-sampler.c" \
-    "$root/packaging/memory-reader.c" "$root/packaging/record.h" \
+    "$root/packaging/memory-reader.c" "$root/packaging/umc-reader.c" "$root/packaging/record.h" \
     "$root/packaging/omarchy-hwinfo-rapl.service" "$root/packaging/omarchy-hwinfo-rapl.timer" \
     "$root/packaging/omarchy-hwinfo-memory.service" "$root/packaging/omarchy-hwinfo-memory.timer" \
     "$root/packaging/omarchy-hwinfo-rapl.conf" "$root/LICENSE" "$work/"
@@ -94,10 +96,19 @@ install_readers() {
   require systemctl
   build_package
   printf '%s\n' 'Installing confined system readers. The sampler shares rounded package, core-domain and DRAM watts and clocks locally; raw counters stay protected.'
+  if [[ $mode != sampler ]]; then
+    printf '%s\n' 'The memory timer shares selected controller settings locally on supported Xeon and AMD K8 systems.'
+  fi
   sudo -- /usr/bin/pacman -U -- "$archive"
   [[ $(pacman -Q -- omarchy-hwinfo-rapl) == "$package_identity" ]] || fail 'installed sampler package does not match the build'
   activate_timers || fail 'sampler package installed, but its timers are not enabled and active; widget unchanged'
 }
+
+if [[ $mode == readers ]]; then
+  install_readers
+  printf '%s\n' 'System readers installed. The memory timer starts only on candidate PCI layouts. No widget changes.'
+  exit 0
+fi
 
 if [[ $mode == sampler ]]; then
   units=(omarchy-hwinfo-rapl.timer)

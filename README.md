@@ -8,12 +8,14 @@
 | **Temperature** | `2` | Temperature readings only, grouped by device |
 | **All sensors** | `3` | Every exposed reading, including fans and clocks |
 | **Memory** | `4` | Live DRAM voltages and DIMM temperatures, active timings where supported, installed memory and stored SPD profiles |
-| **CPU** | `5` | CPU power, limits, voltages, temperatures and clocks, grouped by processor source |
+| **CPU** | `5` | Processor identity, core and cache layout per socket, followed by live CPU power, limits, voltages, temperatures and clocks |
 | **Graphics** | `6` | Each GPU’s sensors, including video memory, fans, clocks and power, plus total GPU power where available |
 
 Use `←` and `→` to cycle through the views. **Current / Min / Max / Avg** share one set of samples across views. `R` resets the statistics; `Esc` closes the panel. Click a group heading to collapse it, or use `G` to focus the table and `↑`/`↓` and `Enter` to navigate. The collector refreshes about every 1.5 seconds while the panel is open.
 
 Click **Compact** or **Expand** (or press `S`) to switch sizes without changing the selected view, collapsed groups, or statistics. Expanded is the default and grows to fit the rows up to the monitor's available height. Compact limits the panel's width and height. In both sizes, the controls stay visible. In Memory, scroll past live readings to see timings and slot details. `Page Up`, `Page Down`, `Home` and `End` move through long views.
+
+**CPU** starts with the processor name, vendor, family/model/stepping, microcode, instruction sets and online dies, cores and threads where Linux reports them. Each cache row shows the number of instances × size per instance, associativity, line size and how many online threads share an instance. A shared L3 counts once, not once per logical CPU. The data comes from `/proc/cpuinfo` and Linux topology and cache attributes in sysfs.
 
 On systems with one confirmed CPU package, its power, limits, CPU voltages and temperatures share one collapsible device heading, like the GPU sections. The same heading is used in each view that has matching rows. On multi-socket hosts the plugin separates CPU packages by physical ID. It pairs core clocks and temperatures only when topology and `coretemp` agree on a unique socket and core. Linux core IDs can have gaps. Ambiguous sources stay separate.
 
@@ -23,11 +25,18 @@ On systems with one confirmed CPU package, its power, limits, CPU voltages and t
 
 **Memory** reads the SMBIOS memory-device properties that systemd's udev already exposes to the desktop user. It shows each reported populated slot's capacity, manufacturer, part number, ranks, and configured and maximum speeds where the firmware supplies them. A supported G.Skill part-number match is labeled as such if the firmware doesn't supply a manufacturer. The DDR clock equivalent is half the firmware-configured transfer rate, not a live clock reading.
 
-The same view can read the JEDEC base timings from already-bound DDR4 `ee1004` and DDR5 `spd5118` devices, and DDR4 XMP 2.0 profiles when present. SPD records are listed by I²C address, separately from firmware slots. Stored CL–tRCD–tRP–tRAS timings and profile voltage are **not** the controller's current settings. XMP 3.0 and EXPO are not decoded. Missing firmware or unreadable SPD is reported as unavailable. The view needs no sudo, never exports serial numbers, and cannot change memory settings.
+**Stored timings (SPD)** come from readable EEPROMs already bound to Linux drivers: `eeprom` or `at24` (device name `spd`) for DDR1–DDR3, `ee1004` for DDR4 and `spd5118` for DDR5. The collector checks the base checksum or CRC and decodes JEDEC timings, supported DDR3 XMP 1.1–1.3, DDR4 XMP 2.0, DDR5 XMP 3.0 and AMD EXPO 1.0 profiles. It lists profiles by I²C address, not slot, and shows secondary timings where available. Stored timings and voltages do not identify the active profile. Missing firmware and unreadable SPD are reported separately. No serial numbers are exported.
 
-**Active timings** are a separate snapshot of the memory controller, taken when you first open Memory in a panel session. On supported Xeon E5 v4 systems the view groups channels with matching settings. It shows CL–tRCD–tRP–tRAS first, then command rate and the remaining controller timings in cycles. The DRAM mode register (MR0) has its own tWR and tRTP for auto-precharge. The scrambling indicator describes the controller setting, not encryption or a stability test. Reopen the panel to refresh.
+**Active timings** are read when you first open Memory. Reopen the panel for a new snapshot. Linux has no universal timing interface. The collector tries these sources in order and never combines different providers into a single channel:
 
-Where firmware reports DDR4 speeds, the view flags timings below the reference minimum in cycles for the configured rate, speed grade and chip width. It uses the fastest reported rate when modules differ, and conservative x4 minimums for unknown width. These comparisons are informational: they neither diagnose errors nor change anything. Missing or contradictory controller readings never fall back to stored profiles.
+- **DDR1:** selected AMD K8 nodes (direct or via the memory service) and Intel 845 controllers (direct only). Half-cycle CAS values such as 2.5 are preserved. DDR2 active timings require a compatible CoreFreq report.
+- **Intel Xeon:** selected E5 v1/v2 DDR3 and E5 v4 DDR4 PCI functions. The packaged memory service can supply a fresh snapshot when the extended registers are protected. Channels with matching settings are grouped. DDR4 MR0 chip tWR and tRTP are separate from controller timings; the scrambling flag is not an encryption or stability check.
+- **AMD Zen:** the packaged `umc-reader` can read DDR4/DDR5 through a compatible [ryzen_smu](https://github.com/brauliobo/ryzen_smu) driver already exposing unprivileged UMC reads. `UMC2:P1:CS0` means controller 2, active memory state 1, chip select 0. Distinct refresh values stay separate.
+- **CoreFreq:** if available, `/usr/bin/corefreq-cli -M` reads the existing local service’s timing report. Recognized legacy, Intel and Zen tables cover DDR2–DDR5 depending on the hardware and driver. The CLI needs access to its daemon’s shared memory, including write access for some versions. The collector requests only the report.
+
+The panel shows primaries first, then the available refresh, secondary, turnaround and other timings, including separate read/write delays where reported. The number of fields varies by controller and driver. Neither the widget nor the installer loads third-party drivers or probes raw I²C buses.
+
+For native E5 v4 readings with firmware-reported DDR4 speeds, the view flags timings below the reference minimum in cycles for the configured rate, speed grade and chip width. It uses the fastest reported rate when modules differ, and conservative x4 minimums for unknown width. These comparisons are informational: they neither diagnose errors nor change anything. Missing or contradictory controller readings never fall back to stored profiles.
 
 ## Install
 
@@ -44,26 +53,20 @@ The default install builds a local Arch package and asks for administrator autho
 
 - **No administrator access:** `bash install.sh --widget-only` does not install or change the system readers or timers. Direct Linux readings still work. Omarchy's generic Git plugin installer also installs only the widget.
 - **Update:** Pull the updated source in this checkout and rerun `bash install.sh`. An existing widget keeps its bar placement and enabled/disabled setting. The installer prints a backup path and restarts Omarchy's shell to load changed widget files; open applications are not restarted. Rerun the installer if first-time widget registration was interrupted.
-- **Stop both readers:** `sudo systemctl disable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer`. New reads reject power and clock samples older than eight seconds and timing samples older than 150 seconds. Direct readings still work. To remove the companion package too, run `sudo pacman -R omarchy-hwinfo-rapl`. To hide the widget without deleting it, run `omarchy plugin disable typhoon.hwinfo`.
+- **Stop both timers:** `sudo systemctl disable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer`. New reads reject power and clock samples older than eight seconds and timing samples older than 150 seconds. Direct and on-demand readings still work. To remove the companion package too, run `sudo pacman -R omarchy-hwinfo-rapl`. To hide the widget without deleting it, run `omarchy plugin disable typhoon.hwinfo`.
 
 See [CPU package power](docs/cpu-package-power.md) for the sampler's permission model and verification limits.
 
-### Headless power and clock sampler
+### Headless readers
 
-On a headless x86-64 Arch host with systemd 253+, `base-devel`, `jq` and
-`sudo`, run these from a reviewed **omarchy-hwinfo 1.9.0 or newer** source
-directory on the monitored machine as your regular user:
+On x86-64 Arch with systemd 253+, `base-devel`, `jq` and `sudo`, run this from a reviewed **omarchy-hwinfo 1.10.0 or newer** checkout on the monitored machine as your regular user:
 
 ```bash
-bash install.sh --sampler-only
-systemctl is-active omarchy-hwinfo-rapl.timer
+bash install.sh --readers-only
+systemctl is-enabled omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer
 ```
 
-This builds and installs the same system package with administrator approval
-and enables only the power/clock timer. It does not require Omarchy, register
-a widget or enable or disable the memory timer. Allow a few seconds for
-`/run/omarchy-hwinfo/` to receive fresh samples. The timer cannot create
-power domains the kernel does not expose.
+This installs the same system package with administrator approval and enables both timers. No desktop or widget is required. The memory timer skips hosts without a candidate Xeon or K8 PCI layout. The AMD Zen reader runs on demand, independently of both timers. Use `--sampler-only` to enable just power and clocks without changing the memory timer. The timers cannot create counters that the kernel does not expose.
 
 ## Hardware coverage and missing readings
 
@@ -96,12 +99,20 @@ no readings here. It has no unit and is never treated as zero watts.
   counters, and CPU or SoC thermal zones are supported where exposed. Without
   CPUFreq policies, a reported MHz value from `/proc/cpuinfo` is for a logical
   CPU, not a measured physical-core clock. This is common in virtual machines.
-- **Motherboards:** The sensor chip and kernel driver determine coverage, not a
-  board-brand whitelist. Examples include Nuvoton, ITE, Winbond, Fintek, ASUS,
-  Gigabyte, MSI, ASRock and server or laptop controllers (including Dell, HP,
-  Lenovo and Apple). Firmware can identify a board even without sensor drivers.
-  Explicit CPU and DRAM channels move to their device groups; unknown voltage
-  inputs stay raw. A supported brand does not imply a calibrated board layout.
+- **Motherboards:** Open **All sensors** (`3`) for board and chipset identity,
+  voltages, VRM temperatures, fan RPM and any other channels Linux exposes.
+  ASUS ROG/TUF, Gigabyte/AORUS, MSI, ASRock, EVGA, BIOSTAR and other boards
+  use the same driver-based discovery. It covers modern and legacy Nuvoton,
+  ITE, Winbond, Fintek and µGuru layouts, vendor firmware interfaces and
+  selected onboard PMBus regulators. See the [manufacturer and driver
+  matrix](docs/decisions/0001-motherboard-sensors.md) for examples and limits.
+  An unlisted brand can work without a profile.
+- **Missing or ambiguous readings:** Check CPU (`5`) for labeled CPU rails and
+  Memory (`4`) for DRAM/VDIMM and DIMM temperatures. Socket, fan and VRM
+  thermistors stay with the board. `VIN5` is a raw pin, not necessarily +5 V.
+  Disabled or faulted channels do not enter statistics; a real 0 RPM does.
+  If only the board name appears, Linux has not exposed a usable board sensor
+  to this user. Running the monitor as root cannot supply a wiring diagram.
 
 No driver is loaded and no hardware permissions are changed by the collector.
 The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
@@ -133,6 +144,48 @@ For the MSI X99A GODLIKE GAMING rev. 1.0 with a single NCT6792 hwmon device driv
 On supported systems, Intel package watts can come from the same [RAPL counter used by btop 1.4.8](https://github.com/aristocratos/btop/blob/v1.4.8/src/linux/btop_collect.cpp#L1032-L1068). The widget never runs `btop` or `sudo`; it reads Linux directly or consumes the sampler's package average. Voltages, requested VID and configured power limits are separate from measured watts.
 
 References: [Linux hwmon ABI](https://docs.kernel.org/hwmon/sysfs-interface.html), [AMD GPU hwmon](https://docs.kernel.org/gpu/amdgpu/thermal.html), [powercap](https://docs.kernel.org/power/powercap/powercap.html), [PMBus](https://docs.kernel.org/hwmon/pmbus.html), [power supply class](https://docs.kernel.org/power/power_supply_class.html).
+
+## Optional Dell iDRAC and Supermicro BMC readings
+
+The widget reads a private local file. The separate `hwinfo-bmc` command
+comes with [rusty-hwinfo](https://github.com/TyphooN-/rusty-hwinfo); it is
+not part of the widget or its system reader package. On the same Linux host,
+install the Rust tools from a checkout that includes `hwinfo-bmc` for this
+optional feature. Normal hardware monitoring does not need Rust.
+
+Use the interface the **management firmware** actually offers. A DDR1-era
+system may only have a local IPMI device or no controller at all. A newer
+PowerEdge or Supermicro board may offer IPMI 2.0, Redfish, or both. Neither
+application contacts a BMC automatically. Run **one** of these one-shot
+commands as the user running the monitor, never under sudo:
+
+```sh
+hwinfo-bmc local rack1
+hwinfo-bmc ipmi rack1 bmc.example.org observer "$HOME/.config/hwinfo/ipmi-password"
+hwinfo-bmc redfish rack1 bmc.example.org System.Embedded.1 "$HOME/.config/hwinfo/bmc.netrc"
+hwinfo-bmc redfish-sensors rack1 bmc.example.org 1 "$HOME/.config/hwinfo/bmc.netrc"
+```
+
+Replace the example host and chassis ID with an authorized target. `rack1`
+is a display alias; use a different one for each machine. Local IPMI needs
+`/usr/bin/ipmitool` and existing device access. Remote IPMI requires LAN+
+cipher 17 and a file containing the password. Redfish needs `/usr/bin/curl`,
+a trusted HTTPS certificate and a netrc entry for the exact host. Use a
+read-only account and a private regular file you own (mode `0600`, not a
+symlink). Never put a password on the command line. `redfish` reads Thermal
+and Power; `redfish-sensors` reads the chassis Sensors collection.
+
+Look for **BMC · rack1** in **All sensors**. The last successful publication
+replaces the previous target and expires after 120 seconds; rerun the sampler
+to refresh. IPMI and Redfish readings never enter local power totals. See
+[transport and cache limits](docs/decisions/0004-management-controllers.md).
+
+## Architecture decisions
+
+- [Motherboard identification, raw inputs and calibration](docs/decisions/0001-motherboard-sensors.md)
+- [Per-socket caches, clocks and power accounting](docs/decisions/0002-cpu-and-power.md)
+- [DDR1–DDR5 profiles, live timings and provider order](docs/decisions/0003-memory-timings.md)
+- [Local IPMI and optional out-of-band management](docs/decisions/0004-management-controllers.md)
 
 ## Development
 

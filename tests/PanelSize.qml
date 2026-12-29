@@ -139,6 +139,28 @@ ShellRoot {
         }
         const current = [test.stage, card.width, card.height, p.sensorView].join(":")
         if (test.geometry !== current) { test.geometry = current; return }
+        if (test.stage === 10) {
+          const list = test.table(pane)
+          test.check(p.sensorView === "cpu", "CPU selection")
+          if (p.latest.cpuPackages?.length) {
+            test.check(list.headerItem && list.atYBeginning, "CPU inventory must open at the top")
+            const title = test.find(list.headerItem, i => typeof i.text === "string" && i.text.startsWith("Socket "))
+            test.check(title && !title.truncated && title.mapToItem(list, 0, 0).y >= -0.5, "clipped CPU identity")
+            if (p.latest.cpuPackages[0].caches.some(c => c.type === "Instruction" && c.level === 1)) {
+              const instruction = test.find(list.headerItem, i => i.text === "L1 Instruction")
+              test.check(instruction && !instruction.truncated && (card.width < 456 || instruction.lineCount === 1),
+                "missing or wrapped L1 instruction cache")
+            }
+            test.checkScrollBar(list, "CPU including caches")
+            pane.scrollToEdge(true)
+            test.check(list.atYEnd, "End must reach CPU sensors")
+            pane.scrollToEdge(false)
+            test.check(list.atYBeginning, "Home must return to CPU identity")
+          }
+          pane.textKey("4", 0)
+          test.stage = 8
+          return
+        }
         if (test.stage === 8) {
           if (!p.memoryData && !p.memoryFailed) return
           const list = test.table(pane)
@@ -213,8 +235,8 @@ ShellRoot {
             test.stage = 7
           } else if (test.stage === 7) {
             test.check(p.compactSize, "keyboard shortcut did not resize")
-            pane.textKey("4", 0)
-            test.stage = 8
+            pane.textKey("5", 0)
+            test.stage = 10
           }
         }
       } catch (error) { test.fail(error) }

@@ -16,6 +16,7 @@ Ui.KeyboardPanel {
   property var stats: Object.create(null)
   property int tick: 0
   property string failure: ""
+  property var cpuPackages: []
   property var memoryData: null
   property bool memoryRequested: false
   property bool memoryFailed: false
@@ -25,6 +26,7 @@ Ui.KeyboardPanel {
   readonly property int cellWidth: Math.min(Commons.Style.space(84), Math.floor(contentWidth * 0.125))
   readonly property int rowHeight: Math.max(Commons.Style.space(38), Commons.Style.font.body + Commons.Style.font.caption + 8)
   readonly property bool compact: cellWidth < Commons.Style.space(65)
+  readonly property bool showCpuDetails: sensorView === "cpu" && cpuPackages.length > 0 && !failure
   readonly property bool showMemory: sensorView === "memory"
   readonly property var views: ["electrical", "temperature", "all", "memory", "cpu", "graphics"]
   readonly property var memoryTotals: memoryData ? Model.memorySummary(memoryData) : null
@@ -43,7 +45,12 @@ Ui.KeyboardPanel {
   contentHeight: fittedContentHeight(loadedContentHeight, compactSize ? Commons.Style.space(460) : 0)
   focusTarget: loadedContent
 
-  function toggleSize() { compactSize = !compactSize }
+  function toggleSize() {
+    const atTop = showCpuDetails && loadedContent && loadedContent.atStart
+    compactSize = !compactSize
+    // A wrapping header changes the ListView origin as the panel narrows.
+    if (atTop) Qt.callLater(function() { if (loadedContent) loadedContent.scrollToStart() })
+  }
 
   function requestMemory() {
     if (!open || !showMemory || memoryRequested || memoryFailed) return
@@ -71,6 +78,7 @@ Ui.KeyboardPanel {
     var data = Model.snapshot(line)
     if (!data) return
     watchdog.restart()
+    if (!latest) cpuPackages = data.cpuPackages || []
     latest = data
     tick++
     stats = Model.sampleStats(data, stats, tick)
@@ -108,6 +116,7 @@ Ui.KeyboardPanel {
     if (open) {
       failure = ""
       latest = null
+      cpuPackages = []
       stats = Object.create(null)
       tick = 0
       memoryData = null
@@ -206,6 +215,7 @@ Ui.KeyboardPanel {
     anchors.fill: parent
     implicitHeight: layout.implicitHeight
 
+    readonly property bool atStart: list.atYBeginning
     function scrollToStart() {
       list.currentIndex = -1
       scrollToEdge(false)
@@ -217,7 +227,7 @@ Ui.KeyboardPanel {
       else list.positionViewAtBeginning()
     }
     function scrollBy(distance) {
-      var start = list.originY
+      var start = list.originY - (list.headerItem ? list.headerItem.height : 0)
       list.contentY = Math.max(start, Math.min(list.contentY + distance, start + list.contentHeight - list.height))
     }
     function stepGroup(direction) {
@@ -260,7 +270,7 @@ Ui.KeyboardPanel {
           tabs.itemAt(next).forceActiveFocus(Qt.ShortcutFocusReason)
       } else {
         // After the last DRAM group, keep the inventory reachable with arrows.
-        if (list.activeFocus && (pane.stepGroup(dy) || !root.showMemory)) return
+        if (list.activeFocus && (pane.stepGroup(dy) || !(root.showMemory || root.showCpuDetails))) return
         pane.scrollBy(dy * root.rowHeight)
       }
     }
@@ -305,7 +315,7 @@ Ui.KeyboardPanel {
           font.bold: true
         }
         Label {
-          text: strings.t(root.showMemory ? "memorySubtitle" : "subtitle")
+          text: strings.t(root.showMemory ? "memorySubtitle" : root.showCpuDetails ? "cpuSubtitle" : "subtitle")
           Layout.fillWidth: true
           color: root.muted
           font.pixelSize: Commons.Style.font.caption
@@ -352,11 +362,10 @@ Ui.KeyboardPanel {
         }
       }
 
-      // Keep column titles fixed in sensor views. In Memory they scroll away
-      // with the live readings, so they don't label the inventory below.
+      // Inventory and its column titles scroll together on CPU and Memory.
       Loader {
         Layout.fillWidth: true
-        active: !root.showMemory
+        active: !root.showMemory && !root.showCpuDetails
         visible: active
         sourceComponent: columns
       }
@@ -397,7 +406,7 @@ Ui.KeyboardPanel {
       Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        Layout.preferredHeight: root.showMemory || telemetry.count > 0
+        Layout.preferredHeight: root.showMemory || root.showCpuDetails || telemetry.count > 0
           ? telemetry.count * root.rowHeight + (list.headerItem ? list.headerItem.height : 0)
             + (list.footerItem ? list.footerItem.height : 0)
           : Math.max(root.rowHeight * 2, emptyState.implicitHeight + Commons.Style.space(16))
@@ -410,9 +419,9 @@ Ui.KeyboardPanel {
           model: telemetry
           reuseItems: true
           keyNavigationEnabled: false
-          header: root.showMemory && telemetry.count ? columns : null
+          header: root.showCpuDetails ? cpuDetails : root.showMemory && telemetry.count ? columns : null
           footer: root.showMemory ? memoryDetails : null
-          activeFocusOnTab: root.showMemory || telemetry.count > 0
+          activeFocusOnTab: root.showMemory || root.showCpuDetails || telemetry.count > 0
           KeyNavigation.tab: tabs.itemAt(0)
           KeyNavigation.backtab: reset.enabled ? reset : sizeButton
           currentIndex: -1
@@ -561,10 +570,89 @@ Ui.KeyboardPanel {
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
           color: root.muted
-          visible: !root.showMemory && telemetry.count === 0
+          visible: !root.showMemory && !root.showCpuDetails && telemetry.count === 0
           text: strings.t(root.failure || (!root.latest ? "waiting" : root.sensorView === "cpu" ? "emptyCpu"
             : root.sensorView === "graphics" ? "emptyGraphics" : root.sensorView === "temperature" ? "emptyTemperature"
             : root.sensorView === "electrical" ? "emptyElectrical" : "empty"))
+        }
+      }
+
+      Component {
+        id: cpuDetails
+        ColumnLayout {
+          x: list.mirrored ? Commons.Style.space(10) : 0
+          width: Math.max(0, list.width - Commons.Style.space(10))
+          spacing: Commons.Style.space(5)
+          Repeater {
+            model: root.cpuPackages
+            ColumnLayout {
+              id: socket
+              required property var modelData
+              Layout.fillWidth: true
+              spacing: Commons.Style.space(4)
+              MemoryBand {
+                text: [strings.t("cpuSocket").arg(Commons.I18n.formatNumber(socket.modelData.socket)),
+                  socket.modelData.name].filter(Boolean).join(" · ")
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                color: root.fg
+                text: {
+                  const p = socket.modelData
+                  return [p.cores ? strings.tn("cpuCores", p.cores).arg(Commons.I18n.formatNumber(p.cores)) : "",
+                    strings.tn("cpuThreads", p.threads).arg(Commons.I18n.formatNumber(p.threads)),
+                    p.dies > 1 ? strings.t("cpuDies").arg(Commons.I18n.formatNumber(p.dies)) : "", p.vendor]
+                    .filter(Boolean).join(" · ")
+                }
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                visible: text.length > 0
+                text: {
+                  const p = socket.modelData
+                  return [p.family !== null ? strings.t("cpuFamily").arg(p.family) : "",
+                    p.model !== null ? strings.t("cpuModel").arg(p.model) : "",
+                    p.stepping !== null ? strings.t("cpuStepping").arg(p.stepping) : "",
+                    p.microcode ? strings.t("cpuMicrocode").arg(p.microcode) : ""].filter(Boolean).join(" · ")
+                }
+              }
+              Repeater {
+                model: socket.modelData.caches
+                RowLayout {
+                  id: cache
+                  required property var modelData
+                  Layout.fillWidth: true
+                  Layout.leftMargin: Commons.Style.space(8)
+                  spacing: Commons.Style.space(6)
+                  MemoryLabel {
+                    Layout.preferredWidth: Commons.Style.space(118)
+                    Layout.fillWidth: false
+                    color: root.fg
+                    font.bold: true
+                    text: strings.t("cpuCache" + cache.modelData.type).arg(cache.modelData.level)
+                  }
+                  MemoryLabel {
+                    text: {
+                      const c = cache.modelData
+                      const size = c.sizeKiB % 1024 === 0 ? root.memorySize(c.sizeKiB / 1024)
+                        : strings.t("cpuKiB").arg(Commons.I18n.formatNumber(c.sizeKiB))
+                      return [strings.t("cpuInstances").arg(Commons.I18n.formatNumber(c.count)).arg(size),
+                        c.ways ? strings.t("cpuWays").arg(Commons.I18n.formatNumber(c.ways)) : "",
+                        c.lineBytes ? strings.t(root.compact ? "cpuLineShort" : "cpuLine").arg(Commons.I18n.formatNumber(c.lineBytes)) : "",
+                        c.sharedThreads > 1 ? strings.t(root.compact ? "cpuSharedShort" : "cpuShared").arg(Commons.I18n.formatNumber(c.sharedThreads)) : ""]
+                        .filter(Boolean).join(" · ")
+                    }
+                  }
+                }
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                visible: socket.modelData.features.length > 0
+                text: strings.t("cpuFeatures").arg(socket.modelData.features.join("  "))
+              }
+            }
+          }
+          Loader { active: telemetry.count > 0; Layout.fillWidth: true; sourceComponent: columns }
         }
       }
 
@@ -596,7 +684,7 @@ Ui.KeyboardPanel {
             text: root.memoryTotals ? strings.t("memoryConfiguredSpeed").arg(root.memoryRate(root.memoryTotals.configuredMts)) : ""
           }
           MemoryLabel {
-            visible: !!root.memoryTotals && root.memoryTotals.configuredMts > 0 && /^DDR[2-5]?$/.test(root.memoryTotals.type)
+            visible: !!root.memoryTotals && root.memoryTotals.configuredMts > 0 && /^DDR[1-5]?$/.test(root.memoryTotals.type)
             text: root.memoryTotals ? strings.t("memoryClock").arg(Commons.I18n.formatNumber(root.memoryTotals.configuredMts / 2, 1)) : ""
           }
           MemoryLabel {
@@ -604,13 +692,13 @@ Ui.KeyboardPanel {
             text: root.controller && root.controller.status ? strings.t("controller." + root.controller.status) : ""
           }
           MemoryLabel {
-            visible: !!root.controller && (!root.controller.status || root.controller.scrambling !== null)
+            visible: !!root.controller && !root.controller.source && (!root.controller.status || root.controller.scrambling !== null)
             text: strings.t(!root.controller || root.controller.scrambling === null ? "controller.scramblingUnknown"
               : root.controller.scrambling ? "controller.scramblingOn" : "controller.scramblingOff")
           }
           MemoryLabel {
             visible: !!root.controller && !root.controller.status && root.controller.undecoded > 0
-            text: visible ? strings.tn("controller.partial", root.controller.undecoded)
+            text: visible ? strings.tn(root.controller.source === "amd_k8" ? "controller.partialNodes" : "controller.partial", root.controller.undecoded)
               .arg(Commons.I18n.formatNumber(root.controller.undecoded, 0)) : ""
           }
           Repeater {
@@ -620,11 +708,19 @@ Ui.KeyboardPanel {
               required property var modelData
               Layout.fillWidth: true
               spacing: Commons.Style.space(4)
-              MemoryBand { text: strings.t("controller.channels").arg(channelSet.modelData.channels.join(", ")) }
+              MemoryBand {
+                text: strings.t(root.controller?.source === "corefreq" ? "controller.corefreq"
+                  : root.controller?.source === "amd_k8" ? "controller.k8"
+                  : root.controller?.source === "intel_845" ? "controller.i845"
+                  : root.controller?.source === "amd_umc" ? "controller.umc" : "controller.channels")
+                  .arg(root.controller?.type || "DDR4")
+                  .arg(channelSet.modelData.channels.join(", "))
+              }
               MemoryLabel {
                 Layout.leftMargin: Commons.Style.space(8)
                 color: root.fg
-                text: strings.t("controller.primary").arg(Model.primaryTimings(channelSet.modelData))
+                text: strings.t(channelSet.modelData.timings.tRCD_RD !== undefined ? "controller.split" : "controller.primary")
+                  .arg(Model.primaryTimings(channelSet.modelData))
               }
               GridLayout {
                 Layout.fillWidth: true
@@ -645,8 +741,15 @@ Ui.KeyboardPanel {
               }
               MemoryLabel {
                 Layout.leftMargin: Commons.Style.space(8)
-                text: strings.t("controller.chips").arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tWR, 0))
-                  .arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tRTP, 0))
+                readonly property string modes: Model.modeSummary(channelSet.modelData)
+                visible: modes.length > 0
+                text: strings.t("controller.modes").arg(modes)
+              }
+              MemoryLabel {
+                Layout.leftMargin: Commons.Style.space(8)
+                visible: channelSet.modelData.chips.tWR !== undefined
+                text: visible ? strings.t("controller.chips").arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tWR, 0))
+                  .arg(Commons.I18n.formatNumber(channelSet.modelData.chips.tRTP, 0)) : ""
               }
               Repeater {
                 model: Model.fastTimings(channelSet.modelData)
@@ -729,9 +832,11 @@ Ui.KeyboardPanel {
                 MemoryLabel {
                   required property var modelData
                   Layout.leftMargin: Commons.Style.space(8)
-                  text: (modelData.kind === "xmp" ? strings.t("memoryXmp").arg(Commons.I18n.formatNumber(modelData.number, 0))
+                  text: (modelData.kind === "expo" ? strings.t("memoryExpo").arg(Commons.I18n.formatNumber(modelData.number, 0))
+                    : modelData.kind === "xmp" ? strings.t("memoryXmp").arg(Commons.I18n.formatNumber(modelData.number, 0))
                     : strings.t("memoryJedec")) + ": " + root.memoryRate(modelData.rate) + " · " + Model.timings(modelData)
                     + " · " + strings.t("memoryVolts").arg(Commons.I18n.formatNumber(modelData.mv / 1000, 3))
+                    + (modelData.secondary ? "\n" + Model.spdSecondary(modelData) : "")
                 }
               }
             }
