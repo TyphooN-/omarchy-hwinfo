@@ -313,6 +313,23 @@ function validController(c) {
   })
 }
 
+function revisionCode(value) {
+  return boundedString(value, 4) && /^0x[0-9A-F]{2}$/.test(value) && value !== "0xFF"
+}
+
+function validDram(d, type) {
+  if (!hasFields(d, ["manufacturer", "densityMbit", "organization", "stepping", "die", "confidence", "evidence", "note"])
+      || ["DDR3", "DDR4", "DDR5"].indexOf(type) < 0
+      || !boundedString(d.manufacturer, 32) || !boundedString(d.die, 32)
+      || !boundedString(d.note, 160) || !boundedString(d.evidence, 96) || !d.evidence
+      || !boundedString(d.organization, 5) || d.organization && !/^[1-8]Rx(4|8|16|32)$/.test(d.organization)
+      || d.stepping !== "" && (type === "DDR3" || !revisionCode(d.stepping))
+      || d.densityMbit !== null && [256,512,1024,2048,4096,8192,12288,16384,24576,32768,49152,65536].indexOf(d.densityMbit) < 0) return false
+  if (d.confidence === "unknown") return !d.die && !d.note
+  return (d.confidence === "high" || d.confidence === "probable")
+    && !!(d.die && d.manufacturer && d.densityMbit && d.organization && d.note)
+}
+
 function memory(line) {
   if (typeof line !== "string" || line.length > 1048576) return null
   try {
@@ -338,7 +355,16 @@ function memory(line) {
     })) return null
     var seen = Object.create(null)
     if (!m.spd.every(function(s) {
-      if (!hasFields(s, ["address", "type", "manufacturer", "part", "profiles"])
+      var keys = ["address", "type", "manufacturer", "part", "profiles"]
+      if (s && s.moduleRevision !== undefined) {
+        if (s.type !== "DDR4" || !revisionCode(s.moduleRevision)) return false
+        keys.push("moduleRevision")
+      }
+      if (s && s.dram !== undefined) {
+        if (!validDram(s.dram, s.type)) return false
+        keys.push("dram")
+      }
+      if (!hasFields(s, keys)
           || !boundedString(s.address, 11) || !/^[0-9]{1,6}-005[0-7]$/.test(s.address) || seen[s.address]
           || ["DDR1", "DDR2", "DDR3", "DDR4", "DDR5"].indexOf(s.type) < 0
           || !boundedString(s.manufacturer, 240) || !boundedString(s.part, 240)

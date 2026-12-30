@@ -929,8 +929,38 @@ Ui.KeyboardPanel {
                 color: root.fg
                 font.bold: true
               }
+              readonly property var chip: modelData.dram || null
               MemoryLabel {
-                text: [spdDevice.modelData.type, spdDevice.modelData.manufacturer, spdDevice.modelData.part].filter(Boolean).join(" · ")
+                text: [spdDevice.modelData.type, spdDevice.modelData.manufacturer, spdDevice.modelData.part,
+                       spdDevice.modelData.moduleRevision ? strings.t("memoryRevision").arg(spdDevice.modelData.moduleRevision) : ""
+                      ].filter(Boolean).join(" · ")
+              }
+              MemoryLabel {
+                visible: !!spdDevice.chip
+                text: {
+                  const c = spdDevice.chip
+                  if (!c) return ""
+                  const n = c.densityMbit
+                  const density = !n ? "" : n >= 1024 ? strings.t("memoryGbit").arg(Commons.I18n.formatNumber(n / 1024, 0))
+                    : strings.t("memoryMbit").arg(Commons.I18n.formatNumber(n, 0))
+                  return strings.t("memoryChips").arg([c.manufacturer || strings.t("memoryUnknownMaker"), density,
+                      c.organization, c.stepping ? strings.t("memoryStepping").arg(c.stepping) : ""].filter(Boolean).join(" · "))
+                }
+              }
+              MemoryLabel {
+                visible: !!spdDevice.chip
+                text: {
+                  const c = spdDevice.chip
+                  if (!c) return ""
+                  if (!c.die) return strings.t("memoryUnknownDie").arg(c.evidence)
+                  return strings.t(c.confidence === "high" ? "memoryHighDie" : "memoryProbableDie").arg(c.die).arg(c.evidence)
+                }
+                color: spdDevice.chip && spdDevice.chip.die ? root.fg : root.muted
+              }
+              MemoryLabel {
+                visible: !!(spdDevice.chip && spdDevice.chip.note)
+                text: visible ? strings.t("memoryHistory").arg(spdDevice.chip.note) : ""
+                font.pixelSize: Commons.Style.font.caption
               }
               Repeater {
                 model: spdDevice.modelData.profiles

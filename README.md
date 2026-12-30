@@ -123,6 +123,14 @@ The [Linux sensor ABI](https://docs.kernel.org/hwmon/sysfs-interface.html) and
 [NVIDIA query interface](https://docs.nvidia.com/deploy/nvidia-smi/) expose
 only what the hardware, drivers and current user allow.
 
+## DRAM chip identification
+
+Open **Memory** (`4`) to see the chip maker separately from the module brand.
+When the stored SPD data supports a match, the panel shows the chip family,
+confidence, evidence and a historical overclocking note. For a label lookup
+without reading hardware, run `/usr/bin/python3 -IB collector.py --dram-ic 8810B`
+from the plugin directory. See [DRAM markings and confidence](docs/dram-ics.md).
+
 ## What the numbers mean
 
 | Source | Entries shown | Interpretation |

@@ -1,0 +1,18 @@
+# type	manufacturer	densityMbit	die	IC markings	G.Skill DDR4 labels	1Rx8 UDIMMs	2Rx8 UDIMMs	G.Skill 1Rx8 XMP	historical OC note
+DDR1	Winbond	256	BH-5	W942508BH-5,BH-5	-	-	-	-	Known for tight 2-2-2 timings on classic DDR systems.
+DDR1	Winbond	256	BH-6	W942508BH-6,BH-6	-	-	-	-	Another early Winbond family prized for low latency.
+DDR1	Winbond	256	CH-5	W942508CH-5,CH-5	-	-	-	-	A distinct Winbond revision; BH-5 settings need not transfer.
+DDR1	Samsung	256	TCCD	K4H560838F-TCCD,TCCD	-	-	-	-	Known for high DDR clocks with relaxed timings.
+DDR2	Micron	512	D9GMH	D9GMH	-	-	-	-	Popular for balancing DDR2 frequency and tight timings.
+DDR2	Micron	512	D9GKX	D9GKX	-	-	-	-	A high-speed Micron bin favored for DDR2 frequency runs.
+DDR3	Elpida	1024	Hyper	J1108BASE-MNH-E,J1108BASE-MGH-E	-	-	-	-	Known for low tRCD and tight primary timings.
+DDR3	Samsung	2048	HYK0	K4B2G0846D-HYK0	-	-	-	-	Known for high DDR3 clocks at relatively tight timings.
+DDR3	SK hynix	4096	MFR	H5TQ4G83MFR,H5TQ4G83MFR-PBC	-	HMT451U6MFR8C-PB	-	-	Often used for high-frequency DDR3 runs with looser timings.
+DDR4	Samsung	8192	B-die	K4A8G085WB,K4A8G085WB-BCPB,K4A8G085WB-BCRC,K4A8G085WB-BCTD	8810B	M378A1K43BB1-CPB,M378A1K43BB2-CRC,M378A1K43BB2-CTD	M378A2K43BB1-CPB,M378A2K43BB1-CRC,M378A2K43BB1-CTD	F4-3200C14-8GTZR@3200:14-14-14-34	Known for tight timings and low tRFC. Sensitive to heat at tight settings.
+DDR4	Samsung	8192	C-die	K4A8G085WC,K4A8G085WC-BCPB,K4A8G085WC-BCRC,K4A8G085WC-BCTD	8810C	M378A1K43CB2-CPB,M378A1K43CB2-CRC,M378A1K43CB2-CTD	M378A2K43CB1-CPB,M378A2K43CB1-CRC,M378A2K43CB1-CTD	-	Voltage scaling can be negative. Do not assume B-die behavior.
+DDR4	SK hynix	8192	CJR	H5AN8G8NCJR,H5AN8G8NCJR-VKC	8821C	HMA81GU6CJR8N-VKN0	-	F4-3466C16-8GTZR@3466:16-18-18-38	Good frequency potential; tRCD often needs more cycles than CL.
+DDR4	SK hynix	8192	DJR	H5AN8G8NDJR,H5AN8G8NDJR-VKC	8821D	HMA81GU6DJR8N-VKN0	HMA82GU6DJR8N-VKN0	-	Favored for high DDR4 frequencies; tRCD can limit timing reductions.
+DDR4	Micron	8192	Rev. E	MT40A1G8SA-075:E	-	-	-	-	Often reaches high clocks; tRCD and tRFC can limit tighter timings.
+DDR4	Micron	16384	Rev. B	MT40A2G8VA-062E:B	-	-	-	-	High-density DDR4 with good frequency potential. Not Samsung B-die.
+DDR5	SK hynix	16384	M-die	H5CG48MEBDX014,H5CG48MEBDX014N	-	HMCG78MEBUA081N,HMCG78MEBUA084N	HMCG88MEBUA084N	-	Known for tight DDR5 subtimings. Distinct from 24 Gbit M-die.
+DDR5	SK hynix	16384	A-die	H5CG48AGBDX018,H5CG48AGBDX018N	-	HMCG78AGBUA081N	-	-	Known for high DDR5 clocks on compatible boards and controllers.

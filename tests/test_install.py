@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WIDGET = ("manifest.json", "SensorWidget.qml", "SensorPanel.qml", "Model.js", "collector.py", "i18n/en.json")
+WIDGET = ("manifest.json", "SensorWidget.qml", "SensorPanel.qml", "Model.js", "collector.py", "dram-ics.tsv", "i18n/en.json")
 
 
 class InstallTest(unittest.TestCase):

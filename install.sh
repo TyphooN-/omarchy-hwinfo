@@ -125,7 +125,7 @@ require flock
 config="$HOME/.config/omarchy"
 plugins="$config/plugins"
 target="$plugins/$id"
-widget=(manifest.json SensorWidget.qml SensorPanel.qml Model.js collector.py i18n/en.json)
+widget=(manifest.json SensorWidget.qml SensorPanel.qml Model.js collector.py dram-ics.tsv i18n/en.json)
 pending_marker=.hwinfo-install-pending
 mkdir -p -- "$plugins"
 exec {lock}<"$plugins"

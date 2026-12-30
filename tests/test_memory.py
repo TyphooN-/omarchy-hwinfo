@@ -619,6 +619,126 @@ class MemoryInventoryTest(unittest.TestCase):
         self.assertNotIn("tCCD_M", rows["5-0054"][1]["secondary"])
         self.assertEqual(rows["5-0054"][1]["secondary"]["tRFC1_dlr"], 216)
 
+    def test_dram_fields_follow_the_spd_generation(self):
+        d = bytearray(256)
+        d[:5] = bytes((0x12, 0x11, 11, 2, 4))
+        d[7:9] = bytes((1, 3))
+        d[117:119] = d[148:150] = bytes((128, 173))
+        d[128:146] = b"HMT451U6MFR8C-PB".ljust(18)
+        d[150] = 66  # manufacturer-specific, not a stepping
+        crc(d, 0, 126, 126)
+        self.add_spd("2-0050", d, "at24", "spd")
+        d = spd_ddr5()
+        d[4], d[6], d[235] = 4, 32, 0x22
+        d[512:514] = bytes((128, 173))
+        d[521:551] = b"HMCG78AGBUA081N".ljust(30)
+        d[552:555] = bytes((128, 173, 2))
+        crc(d, 0, 510, 510)
+        self.add_spd("3-0050", d, "spd5118")
+        d[234] = 64
+        crc(d, 0, 510, 510)
+        self.add_spd("3-0051", d, "spd5118")
+        rows = self.memory()["spd"]
+        self.assertEqual([(s["type"], s.get("dram", {}).get("die")) for s in rows],
+                         [("DDR3", "MFR"), ("DDR5", "A-die"), ("DDR5", "")])
+        self.assertEqual([s["dram"]["stepping"] for s in rows], ["", "0x02", "0x02"])
+        self.assertEqual([s["dram"]["densityMbit"] for s in rows], [4096, 16384, None])
+
+    def test_dram_xmp_at_3466_is_only_a_candidate(self):
+        d = spd_ddr4()
+        d[4], d[12], d[13] = 0x85, 1, 3
+        d[320:322] = bytes((4, 205))
+        d[329:349] = b"F4-3466C16-8GTZR".ljust(20)
+        d[350:353] = bytes((128, 173, 255))
+        d[431] = 256 - 48  # 577 ps
+        d[401:406] = bytes((73, 83, 83, 0, 175))
+        crc(d, 0, 126, 126)
+        self.add_spd("4-0050", d)
+        d[393] = 0x94  # 1.20 V instead of the tested bin
+        self.add_spd("4-0051", d)
+        rows = self.memory()["spd"]
+        self.assertEqual(rows[0]["profiles"][0]["rate"], 3466)
+        self.assertEqual(rows[0]["profiles"][0]["cycles"], [16, 18, 18, 38])
+        self.assertEqual([s.get("dram", {}).get("die") for s in rows], ["CJR", ""])
+        self.assertEqual(rows[0]["dram"]["confidence"], "probable")
+
+    def test_dram_identity_is_not_module_maker_or_stepping_letter(self):
+        d = spd_ddr4()
+        d[4], d[12], d[13] = 0x85, 1, 3
+        d[320:322] = b'\x80\xce'
+        d[329:349] = b'M378A1K43BB2-CRC'.ljust(20)
+        d[349:353] = bytes([0x43, 0x80, 0xce, 0])
+        crc(d, 0, 126, 126)
+        self.add_spd('1-0050', d)
+        d[329:349] = b'M378A1K43CB2-CTD'.ljust(20)
+        d[352] = 0xff
+        self.add_spd('1-0051', d)
+        d[351:353] = bytes([0xad, 0xb1])
+        self.add_spd('1-0052', d)
+        d[351] = 0x4e  # corrupted parity; the base CRC does not cover these bytes
+        self.add_spd('1-0053', d)
+        d[351], d[12] = 0xce, 9  # wrong rank count for this exact part
+        crc(d, 0, 126, 126)
+        self.add_spd('1-0054', d)
+        d[12] = 0x41  # asymmetric
+        crc(d, 0, 126, 126)
+        self.add_spd('1-0055', d)
+        spd = self.memory()['spd']
+        self.assertEqual(len(spd), 6)
+        self.assertEqual(spd[0].get("moduleRevision"), "0x43")
+        self.assertTrue(all('dram' in s for s in spd))
+        a, b, conflict, bad, rank, mixed = [s['dram'] for s in spd]
+        self.assertEqual((a['manufacturer'], a['densityMbit'], a['organization'], a['stepping'],
+                          a['die'], a['confidence']), ('Samsung', 8192, '1Rx8', '0x00', 'B-die', 'high'))
+        self.assertIn('tRFC', a['note'])
+        self.assertEqual((b['die'], b['stepping']), ('C-die', ''))
+        self.assertEqual((conflict['manufacturer'], conflict['stepping']), ('SK hynix', '0xB1'))
+        self.assertEqual(bad['manufacturer'], '')
+        self.assertEqual(mixed['organization'], '')
+        for item in (conflict, bad, rank, mixed):
+            self.assertEqual((item['die'], item['confidence'], item['note']), ('', 'unknown', ''))
+
+    def test_dram_inference_needs_the_exact_part_geometry_and_xmp(self):
+        d = spd_ddr4()
+        d[4], d[12], d[13] = 0x85, 1, 3
+        d[320:322] = b'\x04\xcd'
+        d[329:349] = b'F4-3200C14-8GTZR'.ljust(20)
+        d[350:353] = b'\x80\xce\xff'
+        crc(d, 0, 126, 126)
+        self.add_spd('1-0050', d)
+        d[401:406] = bytes([70, 70, 70, 0, 170])
+        self.add_spd('1-0051', d)
+        d[329:349] = b'F4-3200C14-8GTZR-X'.ljust(20)
+        self.add_spd('1-0052', d)
+        d[329:349] = b'F4-3600C16-16GTZNC'.ljust(20)
+        d[350:353] = b'\x80\xad\x43'
+        self.add_spd('1-0053', d)
+        rows = self.memory()['spd']
+        self.assertEqual([s.get('dram', {}).get('confidence') for s in rows],
+                         ['unknown', 'probable', 'unknown', 'unknown'])
+        self.assertEqual((rows[1]['manufacturer'], rows[1]['dram']['manufacturer'], rows[1]['dram']['die']),
+                         ('G.Skill', 'Samsung', 'B-die'))
+        self.assertIn('XMP', rows[1]['dram']['evidence'])
+
+    def test_offline_dram_markings_do_not_match_substrings(self):
+        for code, die, confidence in [('04213X8810B', 'B-die', 'high'), ('8810C', 'C-die', 'high'),
+                                      ('8821C', 'CJR', 'high'), ('W942508BH-5', 'BH-5', 'confirmed'),
+                                      ('d9gmh', 'D9GMH', 'confirmed'), ('H5CG48AGBDX018N', 'A-die', 'confirmed'),
+                                      ('04213XD9GMH', '', 'unknown'), ('not8810B', '', 'unknown'),
+                                      ('B', '', 'unknown')]:
+            run = subprocess.run([sys.executable, '-IB', str(ROOT / 'collector.py'), '--dram-ic', code],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual((run.returncode, run.stderr), (0, ''))
+            result = json.loads(run.stdout)
+            self.assertEqual((result['die'], result['confidence']), (die, confidence))
+            self.assertNotIn('not8810B', run.stdout)
+
+    def test_dram_lookup_requires_one_standalone_code(self):
+        for extra in (['--memory'], ['--dram-ic', '8810C']):
+            run = subprocess.run([sys.executable, '-IB', str(ROOT / 'collector.py'), '--dram-ic', '8810B', *extra],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (2, ''))
+
     def test_bound_ddr4_spd_reports_jedec_and_xmp_profiles(self):
         self.add_spd("3-0050", spd_ddr4())
         bad = spd_ddr4()

@@ -440,6 +440,21 @@ const active = { channels: ["A", "B", "C", "D"], timings: Object.fromEntries(nam
 const controller = { status: "", undecoded: 0, sets: [active], grade: 2400, scrambling: true };
 const noController = { status: "unsupported", undecoded: 0, sets: [], grade: null, scrambling: null };
 
+test("DRAM identity is optional, bounded and separate from the module maker", () => {
+  const parse = dram => model.memory(inventory({ firmware: false, modules: [], spd: [{ ...eeprom, dram }],
+    spdUnreadable: 0, controller: noController }));
+  const good = { manufacturer: "Samsung", densityMbit: 8192, organization: "1Rx8", stepping: "0x00",
+    die: "B-die", confidence: "probable", evidence: "Part + XMP", note: "Tight timings" };
+  assert.ok(parse(good));
+  assert.ok(parse(undefined));
+  assert.ok(parse({ ...good, manufacturer: "", densityMbit: null, organization: "", stepping: "",
+    die: "", confidence: "unknown", note: "", evidence: "Insufficient evidence" }));
+  for (const patch of [{ extra: 1 }, { densityMbit: -1 }, { stepping: "0xFF" }, { organization: "0Rx8" },
+      { confidence: "unknown" }, { confidence: "confirmed" }, { die: "" }, { note: "x".repeat(161) }]) {
+    assert.equal(parse({ ...good, ...patch }), null);
+  }
+});
+
 test("memory details are validated strictly and never carry unexpected fields", () => {
   const good = { firmware: true, modules: [dimm, { ...dimm, slot: "DIMM_B1", configuredMv: 1350,
                  manufacturer: "", manufacturerSource: "", ranks: null }], spd: [eeprom], spdUnreadable: 1,

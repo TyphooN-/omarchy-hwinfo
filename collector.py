@@ -2,6 +2,7 @@
 
 import argparse
 import binascii
+import functools
 import hashlib
 import itertools
 import json
@@ -690,6 +691,96 @@ def read_spd(path, size):
     return b""
 
 
+@functools.lru_cache(maxsize=1)
+def dram_catalog():
+    # Local data only. A missing catalog must not cost us the SPD inventory.
+    table = read_text(Path(__file__).with_name("dram-ics.tsv"), 65536)
+    rows = []
+    for line in table.splitlines():
+        if line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if (len(fields) != 10 or not re.fullmatch(r"DDR[1-5]", fields[0])
+                or not memory_number(fields[2], 65536) or not all(fields)
+                or any(not s.isascii() or not s.isprintable() for s in fields)
+                or max(map(len, fields)) > 160 or max(len(fields[i]) for i in (1, 3)) > 32):
+            return []
+        rows.append(fields)
+    return rows
+
+
+def dram_lookup(code):
+    # Accept only the printed marking, a five-character suffix or a complete
+    # G.Skill 042 code. Do not echo it or associate it with a physical slot.
+    unknown = dict(type="", manufacturer="", densityMbit=None, die="", confidence="unknown",
+                   evidence="No exact marking or label match", note="")
+    if not re.fullmatch(r"[a-zA-Z0-9:.-]{1,32}", code):
+        return unknown
+    code = code.upper()
+    label = code[-5:] if re.fullmatch(r"042[A-Z0-9]{8}", code) else code
+    result = None
+    for kind, maker, density, die, markings, sticker, _, _, _, note in dram_catalog():
+        if code in markings.split(","):
+            level, evidence = "confirmed", "Exact IC marking"
+        elif label == sticker != "-":
+            level, evidence = "high", "G.Skill 042 label (community decoding)"
+        else:
+            continue
+        if result:
+            return unknown
+        result = dict(type=kind, manufacturer=maker, densityMbit=int(density), die=die,
+                      confidence=level, evidence=evidence, note=note)
+    return result or unknown
+
+
+def dram_identity(d, module, part):
+    # The validated SPD image is the only input. The manufacturing block is
+    # outside the base CRC; check BOTH parity bits separately for each ID.
+    kind = module["type"]
+    if kind == "DDR5":
+        pos, org, width = 552, d[234], d[6] >> 5
+        densities = (None, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536)
+        code = d[4] & 31
+        simple, bus = d[4] >> 5 == 0, d[235] == 0x22
+    else:
+        if kind == "DDR4":
+            pos, org, simple, bus = 350, d[12], d[6] == 0, d[13] == 3
+            densities = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 12288, 24576)
+        else:
+            pos, org, simple, bus = 148, d[7], not d[33] & 0x80, d[8] == 3
+            densities = (256, 512, 1024, 2048, 4096, 8192, 16384)
+        code, width = d[4] & 15, org & 7
+    maker = jedec_vendor(d[pos], d[pos + 1])
+    stepping = "" if kind == "DDR3" or d[pos + 2] == 255 else f"0x{d[pos + 2]:02X}"
+    # Never collapse mixed ranks to the first package's geometry.
+    uniform = not org & 0xc0
+    density = densities[code] if uniform and code < len(densities) else None
+    ranks = 1 + ((org >> 3) & 7)
+    organization = f"{ranks}Rx{4 << width}" if uniform and width <= 3 else ""
+    result = dict(manufacturer=maker, densityMbit=density, organization=organization, stepping=stepping,
+                  die="", confidence="unknown", evidence="Insufficient or conflicting SPD evidence", note="")
+    if (not maker or not density or not simple or not bus or d[3] != 2
+            or organization not in ("1Rx8", "2Rx8") or not part or part == "-"):
+        return result
+    match = None
+    for row in dram_catalog():
+        if row[:3] != [kind, maker, str(density)]:
+            continue
+        if module["manufacturer"] == maker and part in row[5 + ranks].split(","):
+            level, evidence = "high", "SPD part + chip ID + geometry"
+        elif (module["manufacturer"] == "G.Skill" and ranks == 1
+              and any(p["kind"] == "xmp" and p["mv"] == 1350
+                      and row[8] == f"{part}@{p['rate']}:" + "-".join(map(str, p["cycles"]))
+                      for p in module["profiles"])):
+            level, evidence = "probable", "SPD part + chip ID + geometry + XMP"
+        else:
+            continue
+        if match:
+            return result
+        match = dict(result, die=row[3], confidence=level, evidence=evidence, note=row[9])
+    return match or result
+
+
 def decode_spd(data, address):
     if len(data) == 256 and data[2] in (7, 8):
         if sum(data[:63]) & 255 != data[63]:
@@ -716,8 +807,13 @@ def decode_spd(data, address):
             return None
         vendor = jedec_vendor(*data[maker:maker + 2])
     name = data[part:part + length].rstrip(b" \x00\xff")
-    return {"address": address, "type": kind, "manufacturer": vendor,
-            "part": memory_label(name.decode("ascii")) if name.isascii() else "", "profiles": decode(data)}
+    raw = name.decode("ascii") if name.isascii() else ""
+    module = dict(address=address, type=kind, manufacturer=vendor, part=memory_label(raw), profiles=decode(data))
+    if kind == "DDR4" and data[349] != 255:
+        module["moduleRevision"] = f"0x{data[349]:02X}"
+    if kind in ("DDR3", "DDR4", "DDR5"):
+        module["dram"] = dram_identity(data, module, raw)
+    return module
 
 
 def spd_memory(sysfs):
@@ -3693,9 +3789,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stream", action="store_true", help="emit one snapshot per line while running")
     mode.add_argument("--memory", action="store_true", help="emit one read-only memory inventory and exit")
+    mode.add_argument("--dram-ic", metavar="CODE", help="look up an IC marking or G.Skill 042 suffix offline (JSON)")
     parser.add_argument("--sysfs", type=Path, help="read from this sysfs tree (fixture testing)")
     parser.add_argument("--udevadm", type=Path, help="use this udev property reader with --sysfs (fixture testing)")
     args = parser.parse_args()
+    if args.dram_ic is not None:
+        if len(sys.argv) != 3 or sys.argv[1] != "--dram-ic":
+            parser.error("--dram-ic is a standalone lookup")
+        print(json.dumps(dram_lookup(args.dram_ic), separators=(",", ":")))
+        return
     if args.udevadm is not None and (args.sysfs is None or not args.udevadm.is_absolute()):
         parser.error("--udevadm requires a fixture --sysfs and an absolute executable path")
     sysfs = args.sysfs or Path("/sys")
