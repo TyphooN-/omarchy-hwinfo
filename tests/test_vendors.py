@@ -148,9 +148,23 @@ class Vendors(unittest.TestCase):
         self.put("bus/pci/devices/0000:0b:00.0/tile0/gt0/freq0", act_freq=1700, cur_freq=2100)
         groups = self.read()
         self.assertEqual(len(groups), 3)
-        for slot, expected in [("00:02.0", [950]), ("0a:00.0", [0, 25, 93]), ("0b:00.0", [1700])]:
+        for slot, expected in [("00:02.0", [950]), ("0a:00.0", [0, 100 / 2**20, 25, 93]), ("0b:00.0", [1700])]:
             rows = groups["gpu:0000:" + slot]["sensors"]
             self.assertEqual(sorted(r["value"] for r in rows), expected)
+
+    def test_gpu_memory_amounts_and_active_dpm_levels(self):
+        device = self.pci("0000:03:00.0", "0x1002", "0x030000", mem_info_vram_total=8388608,
+                          mem_info_vram_used=1572864, mem_info_gtt_total=4194304, mem_info_gtt_used=0,
+                          mem_info_vis_vram_total=1024, mem_info_vis_vram_used=1025,
+                          pp_dpm_socclk="0: 480Mhz *\n1: 1200Mhz", pp_dpm_fclk="0: 500Mhz *\n1: 666Mhz *",
+                          pp_dpm_vclk="0: 0MHz *", pp_dpm_dclk="0: 4Mhz")
+        rows = self.read()["gpu:0000:03:00.0"]["sensors"]
+        self.assertEqual({r["label"]: (r["kind"], r["value"]) for r in rows}, {
+            "VRAM used": ("percent", 18.75), "VRAM allocated": ("mib", 1.5), "GTT allocated": ("mib", 0),
+            "SoC clock (DPM)": ("clock", 480), "Video clock (DPM)": ("clock", 0)})
+        (device / "power").mkdir()
+        (device / "power/runtime_status").write_text("suspended")
+        self.assertTrue(all(r["value"] is None for r in self.read()["gpu:0000:03:00.0"]["sensors"]))
 
     def test_thermal_fallback_and_motherboard_labels(self):
         self.put("class/dmi/id", board_vendor="Default string", board_name="To be filled by O.E.M.",
@@ -205,6 +219,21 @@ class Vendors(unittest.TestCase):
         c.nvidia_power_query = lambda: self.fail("already has power")
         self.assertEqual(draw()["GPU power"]["value"], 23)
 
+    def test_gpu_inventory_reuses_the_first_resolved_pci_sample(self):
+        self.pci("0001:0a:00.0")
+        self.pci("0000:0a:00.0", "0x1002", "0x030000", revision="0xc1")
+        c = Collector(self.sys)
+        c.amd_names[("0x2684", "0xc1")] = "Test Radeon"
+        c.nvidia_query = lambda: ("00000001:0A:00.0, NVIDIA RTX A, 60.25, 200, 61, 93, 12, 1600, 8600, 45, 100, 400\n"
+                                  "00000000:0A:00.0, NVIDIA RTX A, 50, N/A, 57, 0, 3, 200, 240, N/A, 5, 1024\n")
+        info = c.snapshot()["hardware"]
+        self.assertIn(["Product", "Test Radeon"], info[0]["fields"])
+        self.assertNotIn("VRAM", dict(info[0]["fields"]))
+        self.assertIn(["Product", "NVIDIA RTX A"], info[1]["fields"])
+        self.assertIn(["VRAM", "400 MiB"], info[1]["fields"])
+        c.nvidia_query = None
+        self.assertEqual(c.snapshot()["hardware"], info)
+
     def test_nvidia_pci_identity_units_and_no_double_counting(self):
         d = self.pci("0000:0a:00.0")
         self.pci("0001:0a:00.0")
@@ -222,6 +251,8 @@ class Vendors(unittest.TestCase):
         self.assertEqual((rows["GPU power limit"]["kind"], rows["GPU power limit"]["value"]), ("limit", 200))
         self.assertEqual((rows["GPU fan speed"]["kind"], rows["GPU fan speed"]["value"]), ("percent", 45))
         self.assertEqual(rows["VRAM used"]["value"], 25)
+        self.assertEqual(rows["VRAM allocated"]["value"], 100)
+        self.assertNotIn("VRAM allocated", {r["label"] for r in one["sensors"]})
         self.assertEqual(rows["GPU utilization"]["value"], 93)
         self.assertEqual(rows["Memory clock"]["value"], 8600)
         self.assertEqual(rows["GPU power"]["source"], "nvidia-smi/power.draw")

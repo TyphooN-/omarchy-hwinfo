@@ -1,7 +1,7 @@
 var units = { power: "W", voltage: "V", current: "A", vid: "V", limit: "W", temperature: "°C",
-             fan: "RPM", clock: "MHz", cpu_clock: "MHz", percent: "%", availability: "" }
+             fan: "RPM", clock: "MHz", cpu_clock: "MHz", percent: "%", mib: "MiB", mib_per_sec: "MiB/s", availability: "" }
 var decimals = { power: 1, voltage: 3, current: 3, vid: 3, limit: 1, temperature: 1,
-                 fan: 0, clock: 0, cpu_clock: 0, percent: 0, availability: 0 }
+                 fan: 0, clock: 0, cpu_clock: 0, percent: 0, mib: 0, mib_per_sec: 2, availability: 0 }
 var electrical = ["power", "voltage", "current", "vid", "limit", "cpu_clock", "availability"]
 var methods = ["reading", "raw", "driver_avg", "limit", "request", "counter", "firmware", "contract", "estimated",
                "hwinfo_profile", "rapl_service", "scaling_clock", "sum", "package_gpu", "bus_clock", "ring_clock", "bmc"]
@@ -61,12 +61,37 @@ function validCpuPackages(packages) {
   })
 }
 
+// The collector counts Unicode scalars, not UTF-16 code units. Reject lone
+// surrogates, line breaks, control characters and display direction overrides.
+function hardwareText(value, max) {
+  if (!boundedString(value, max * 2) || !value.trim()
+      || /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/.test(value)) return false
+  for (var i = 0, count = 0; i < value.length; ++i) {
+    var code = value.codePointAt(i)
+    if (++count > max || (code >= 0xd800 && code <= 0xdfff)) return false
+    if (code > 0xffff) ++i
+  }
+  return true
+}
+
+function validHardware(sections) {
+  var kinds = ["system", "cpu", "board", "memory", "gpu", "display", "storage", "network", "audio", "usb", "battery", "pci"]
+  return Array.isArray(sections) && sections.length <= 64 && sections.every(function(section) {
+    return hasFields(section, ["kind", "title", "fields"]) && kinds.indexOf(section.kind) >= 0
+      && hardwareText(section.title, 120) && Array.isArray(section.fields)
+      && section.fields.length > 0 && section.fields.length <= 24 && section.fields.every(function(field) {
+        return Array.isArray(field) && field.length === 2 && hardwareText(field[0], 48) && hardwareText(field[1], 120)
+      })
+  })
+}
+
 function snapshot(line) {
   if (typeof line !== "string" || line.length > 1048576) return null
   try {
     var data = JSON.parse(line)
     if (!data || data.version !== 1 || !Array.isArray(data.groups) || data.groups.length > 80
         || typeof data.truncated !== "boolean"
+        || (data.hardware !== undefined && !validHardware(data.hardware))
         || (data.cpuPackages !== undefined && !validCpuPackages(data.cpuPackages))) return null
     var total = 0
     var seenGroups = Object.create(null)
@@ -81,12 +106,14 @@ function snapshot(line) {
       for (var j = 0; j < g.sensors.length; ++j) {
         var r = g.sensors[j]
         if (!r || !boundedString(r.id, 256) || seenRows[r.id] || !boundedString(r.label, 240)
-            || !boundedString(r.source, 144) || !Object.prototype.hasOwnProperty.call(units, r.kind)
+            || !boundedString(r.source, 144) || typeof r.kind !== "string" || !Object.prototype.hasOwnProperty.call(units, r.kind)
             || methods.indexOf(r.method) < 0 || statuses.indexOf(r.status) < 0
             || (r.value !== null && (!Number.isFinite(r.value) || Math.abs(r.value) > 1e9))
             || ((r.status === "fault" || r.status === "disabled") && r.value !== null)
             || (r.kind === "availability" && (r.value !== null || ["unavailable", "sleeping"].indexOf(r.status) < 0))
             || (r.kind === "cpu_clock" && r.value !== null && r.value <= 0)
+            || ((r.kind === "mib" || r.kind === "mib_per_sec")
+                && (r.value < 0 || (r.method !== "reading" && r.method !== "counter")))
             || (r.coreTempId !== undefined && (r.kind !== "cpu_clock" || !boundedString(r.coreTempId, 256)))
             || (r.sharedPolicy !== undefined && (r.kind !== "cpu_clock" || typeof r.sharedPolicy !== "boolean"))
             || ((r.method === "sum" || r.method === "package_gpu") && (r.kind !== "power" || r.value < 0))
@@ -463,6 +490,15 @@ function sampleStats(data, previous, tick) {
   return output
 }
 
+// Inventory is not telemetry. Preserve the collector's order and repeated devices.
+function hardwareForView(sections, view) {
+  if (view === "all") return sections
+  if (view !== "cpu" && view !== "memory" && view !== "graphics") return []
+  return sections.filter(function(section) {
+    return view === "graphics" ? section.kind === "gpu" || section.kind === "display" : section.kind === view
+  })
+}
+
 // Device tabs use the collector's identity, not labels like "Memory clock" on a GPU.
 function matchesDevice(group, view) {
   if (view === "cpu") return group.kind === "cpu" || group.kind === "cpu_power"
@@ -471,7 +507,12 @@ function matchesDevice(group, view) {
   return true
 }
 
-function statusKey(status, source, method) {
+function activityCounter(method, unit) {
+  return method === "counter" && (unit === "%" || unit === "MiB/s" || unit === "MiB")
+}
+
+function statusKey(status, source, method, unit) {
+  if (status === "warming" && activityCounter(method, unit)) return "dataWarming"
   if (status !== "unavailable") return status
   if (source === "nvidia-smi/power.draw") return "nvidia_draw"
   if (source.indexOf("PCI ") === 0) return "no_gpu_sensors"

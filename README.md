@@ -11,6 +11,10 @@
 | **CPU** | `5` | Processor identity, core and cache layout per socket, followed by live CPU power, limits, voltages, temperatures and clocks |
 | **Graphics** | `6` | Each GPU’s sensors, including video memory, fans, clocks and power, plus total GPU power where available |
 
+For **Hardware inventory**, select **All sensors** (`3`) and press `I` to jump to the inventory. Click its heading to fold or expand it. Use `Home` and `End` to jump through the list. It includes chassis, motherboard and firmware, CPU policies, PCIe links, GPU memory and firmware, displays, disks, network, USB, audio and battery details where Linux exposes them. CPU and Graphics offer just their relevant sections. Close and reopen the panel to rescan.
+
+**All sensors** also tracks total, package and physical-core CPU usage, I/O wait, steal time, memory and swap usage, drive activity, network throughput, graphics memory allocations and battery wear. Rates need two samples. Missing readings stay unavailable rather than counting as zero.
+
 Use `←` and `→` to cycle through the views. **Current / Min / Max / Avg** share one set of samples across views. `R` resets the statistics; `Esc` closes the panel. Click a group heading to collapse it, or use `G` to focus the table and `↑`/`↓` and `Enter` to navigate. The collector refreshes about every 1.5 seconds while the panel is open.
 
 Click **Compact** or **Expand** (or press `S`) to switch sizes without changing the selected view, collapsed groups, or statistics. Expanded is the default and grows to fit the rows up to the monitor's available height. Compact limits the panel's width and height. In both sizes, the controls stay visible. In Memory, scroll past live readings to see timings and slot details. `Page Up`, `Page Down`, `Home` and `End` move through long views.
@@ -186,10 +190,13 @@ to refresh. IPMI and Redfish readings never enter local power totals. See
 - [Per-socket caches, clocks and power accounting](docs/decisions/0002-cpu-and-power.md)
 - [DDR1–DDR5 profiles, live timings and provider order](docs/decisions/0003-memory-timings.md)
 - [Local IPMI and optional out-of-band management](docs/decisions/0004-management-controllers.md)
+- [Hardware inventory, live utilization and Linux coverage limits](docs/decisions/0005-hardware-inventory.md)
 
 ## Development
 
 Read a JSON snapshot with `/usr/bin/python3 -IB collector.py`, or add `--stream` to see successive samples and eligible powercap and hwmon energy deltas. Run `/usr/bin/python3 -IB collector.py --memory` for the one-shot module inventory. The collector reads local Linux interfaces and makes no network requests.
+
+The optional `hardware` array contains ordered sections: `kind`, `title` and `fields` (pairs of label and formatted value). Use `groups` for numeric sensors, including `mib` (MiB) and `mib_per_sec` (MiB/s). A `warming` counter has no usable delta yet. Check `truncated` before comparing snapshots.
 
 Run the Python and Node.js test suites and validate the widget with:
 

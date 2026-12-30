@@ -18,6 +18,79 @@ function data(value, options = {}) {
 const empty = Object.create(null);
 const plain = (obj) => JSON.parse(JSON.stringify(obj));
 
+for (const [kind, unit, places] of [["mib", "MiB", 0], ["mib_per_sec", "MiB/s", 2]]) {
+  test(`${unit} readings and counters retain row identity, statistics and device filters`, () => {
+    const parse = (value, method, status = "") => {
+      const d = data(value, { id: "bytes", label: "Memory", kind, source: "fixture", method, status });
+      d.groups[0].kind = "gpu";
+      return model.snapshot(JSON.stringify(d));
+    };
+    for (const method of ["reading", "counter"]) {
+      const first = parse(0, method), gap = parse(null, method, "warming"), next = parse(12.5, method);
+      assert.ok(first && gap && next, `${kind} ${method} must admit zero, missing and fractional readings`);
+      let stats = model.sampleStats(first, empty, 1);
+      stats = model.sampleStats(gap, stats, 2);
+      assert.equal(model.table(gap, stats, empty, "all", false)[1].hasCurrent, false);
+      stats = model.sampleStats(next, stats, 3);
+      for (const view of ["all", "graphics"]) {
+        const row = model.table(next, stats, empty, view, false)[1];
+        assert.deepEqual([row.rowId, row.unit, row.places, row.method, row.lo, row.hi, row.mean],
+          ['["group-a","bytes"]', unit, places, method, 0, 12.5, 6.25]);
+      }
+      for (const view of ["electrical", "temperature", "cpu", "memory"])
+        assert.equal(model.table(next, stats, empty, view, false).length, 0);
+      assert.equal(parse(-0.01, method), null);
+    }
+    for (const bad of ["raw", "estimated", "limit", "firmware"]) assert.equal(parse(1, bad), null);
+    assert.equal(parse("1", "reading"), null);
+  });
+}
+
+test("hardware inventory is optional, bounded and independent of live groups", () => {
+  const parse = hardware => model.snapshot(JSON.stringify({ version: 1, truncated: false, groups: [], hardware }));
+  const section = { kind: "board", title: "Mainboard", fields: [["Model", "<b>Example</b>"]] };
+  const kinds = ["system", "cpu", "board", "memory", "gpu", "display", "storage", "network", "audio", "usb", "battery", "pci"];
+  const hardware = kinds.map(kind => ({ ...section, kind }));
+  assert.equal(parse().hardware, undefined);
+  assert.deepEqual(plain(parse([]).hardware), []);
+  assert.deepEqual(plain(parse(hardware).hardware), hardware);
+  assert.ok(parse(Array(64).fill({ ...section, fields: Array(24).fill(section.fields[0]) })));
+  for (const bad of [null, {}, "", [null], [section, {}], Array(65).fill(section)])
+    assert.equal(parse(bad), null);
+  for (const bad of [{ kind: "unknown" }, { kind: ["board"] }, { other: "unexpected" }, { title: null },
+                     { fields: [] }, { fields: {} }, { fields: Array(25).fill(section.fields[0]) }])
+    assert.equal(parse([{ ...section, ...bad }]), null);
+  for (const bad of [null, {}, "xx", ["key"], ["key", 7], ["key", "value", "extra"]])
+    assert.equal(parse([{ ...section, fields: [bad] }]), null);
+});
+
+test("hardware sections follow device identity, including monitors on Graphics, without becoming sensors", () => {
+  const hardware = ["system", "gpu", "cpu", "display", "memory", "gpu", "network"].map((kind, i) =>
+    ({ kind, title: "Memory", fields: [["Device", String(i)]] }));
+  const d = model.snapshot(JSON.stringify({ version: 1, truncated: false, groups: [], hardware }));
+  assert.deepEqual(plain(model.sampleStats(d, empty, 1)), {});
+  for (const [view, indices] of Object.entries({ all: [0, 1, 2, 3, 4, 5, 6], graphics: [1, 3, 5],
+                                               cpu: [2], memory: [4], electrical: [], temperature: [] })) {
+    assert.equal(model.table(d, empty, empty, view, false).length, 0);
+    assert.deepEqual(plain(model.hardwareForView(d.hardware, view)), indices.map(i => hardware[i]));
+  }
+});
+
+test("hardware text counts Unicode scalars and rejects empty, control and malformed text", () => {
+  const parse = (title, key, value) => model.snapshot(JSON.stringify({ ...data(1),
+    hardware: [{ kind: "display", title, fields: [[key, value]] }] }));
+  const long = "🖥".repeat(120), key = "🖥".repeat(48);
+  assert.ok(parse(long, key, long));
+  assert.equal(parse(long + "!", key, long), null);
+  assert.equal(parse(long, key + "!", long), null);
+  assert.equal(parse(long, key, long + "!"), null);
+  for (const invalid of ["", "   ", "a\nb", "a\x1bb", "a\x85b", "x\u202ey", "x\u2067y", "\ud800", "a\udc00b"]) {
+    assert.equal(parse(invalid, key, long), null);
+    assert.equal(parse(long, invalid, long), null);
+    assert.equal(parse(long, key, invalid), null);
+  }
+});
+
 test("hwmon faults and disabled inputs do not enter history or hide other sensors", () => {
   const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"));
   for (const status of ["fault", "disabled"]) {
@@ -656,4 +729,14 @@ test("AMD UMC keeps per-CS refresh, zero timings and the active bank", () => {
       {timings:{...timings, tRAS:0}}, {timings:{...timings, bad:1}}]) assert.equal(parse({...good,...change}), null);
   assert.equal(parse(good, {type:"DDR3"}), null);
   assert.equal(parse(good, {type:"DDR4"}), null);
+});
+
+test("activity counters warm up without claiming an energy measurement", () => {
+  for (const unit of ["%", "MiB/s", "MiB"]) {
+    assert.equal(model.statusKey("warming", "/proc/stat", "counter", unit), "dataWarming");
+    assert.equal(model.activityCounter("counter", unit), true);
+  }
+  assert.equal(model.statusKey("warming", "powercap/energy_uj", "counter", "W"), "warming");
+  assert.equal(model.activityCounter("counter", "W"), false);
+  assert.equal(model.activityCounter("reading", "%"), false);
 });

@@ -49,7 +49,8 @@ KINDS = {
     "humidity": ("percent", 1_000),
 }
 ORDER = {key: i for i, key in enumerate(("power", "voltage", "current", "vid", "limit",
-                                          "temperature", "cpu_clock", "fan", "clock", "percent", "availability"))}
+                                          "temperature", "cpu_clock", "fan", "clock", "percent", "availability",
+                                          "mib", "mib_per_sec"))}
 GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other", "bmc"))}
 CPU_DRIVERS = {"coretemp", "k8temp", "k10temp", "zenpower", "zenpower3", "amd_energy", "fam15h_power",
                "sbrmi", "sbtsi", "sbtsi_temp", "amd_hsmp", "via_cputemp", "intel_peci", "peci_cputemp",
@@ -1693,10 +1694,12 @@ def nvidia_rows(card, known):
             if reading is not None or field == "power.draw":
                 yield sample("nvidia/" + field, label, kind, reading, "limit" if kind == "limit" else "reading",
                              "nvidia-smi/" + field)
-    usage = vram_row(value("memory.used", 0, 1e9), value("memory.total", 1, 1e9),
+    used = value("memory.used", 0, 1e9)
+    usage = vram_row(used, value("memory.total", 1, 1e9),
                      "nvidia-smi/memory.used / memory.total")
     if usage:
         yield usage
+        yield sample("gpu/vram_used", "VRAM allocated", "mib", used, "reading", "nvidia-smi/memory.used")
 
 
 def amd_rows(device):
@@ -1704,10 +1707,23 @@ def amd_rows(device):
         percent, _ = read_int(device / key)
         if percent is not None and 0 <= percent <= 100:
             yield sample(key, title, "percent", percent, "reading", "amdgpu/" + key)
-    usage = vram_row(read_int(device / "mem_info_vram_used")[0], read_int(device / "mem_info_vram_total")[0],
-                     "amdgpu/mem_info_vram_used / mem_info_vram_total")
-    if usage:
-        yield usage
+    for pool, label in (("vram", "VRAM allocated"), ("vis_vram", "CPU-visible VRAM allocated"), ("gtt", "GTT allocated")):
+        key = f"mem_info_{pool}_used"
+        used, total = read_int(device / key)[0], read_int(device / f"mem_info_{pool}_total")[0]
+        if used is None or total is None or total <= 0 or not 0 <= used <= total:
+            continue
+        if pool == "vram":
+            yield vram_row(used, total, "amdgpu/mem_info_vram_used / mem_info_vram_total")
+        yield sample(f"gpu/{pool}_used", label, "mib", used / 2**20, "reading", "amdgpu/" + key)
+    # An active DPM level is a driver power state, not a measured frequency.
+    for suffix, label in (("socclk", "SoC"), ("fclk", "Fabric"), ("dcefclk", "Display"), ("vclk", "Video"),
+                          ("dclk", "Decoder"), ("vclk1", "Video 1"), ("dclk1", "Decoder 1")):
+        key = "pp_dpm_" + suffix
+        marked = [line for line in read_text(device / key, 4096).splitlines() if "*" in line]
+        if len(marked) == 1:
+            active = re.fullmatch(r"\s*(?:[0-9]+|S):\s*([0-9]{1,5})\s*MHz\s*\*\s*", marked[0], re.I)
+            if active:
+                yield sample(key, f"{label} clock (DPM)", "clock", int(active[1]), "reading", "amdgpu/" + key)
 
 
 def intel_rows(device, card):
@@ -1765,6 +1781,7 @@ def platform_graphics(root, hardware):
 
 def graphics(collector, hardware):
     """PCI covers headless cards too. DRM supplies optional driver files, not identity."""
+    products = {}
     root, query = collector.sysfs, collector.nvidia_query
     platform_graphics(root, hardware)
     cards, devices, blocked = {}, {}, set()
@@ -1804,6 +1821,10 @@ def graphics(collector, hardware):
         model = GPU_VENDORS.get(vendor, "PCI") + " GPU"
         if device:
             code = read_text(device / "device").lower()
+            if collector.hardware is None and vendor == "0x1002":
+                rev = read_text(device / "revision").lower()
+                if product := collector.amd_names.get((code, rev)):
+                    products[slot] = {"Product": product}
             if vendor == "0x102b" and code in MATROX_G200:
                 model = "Matrox " + MATROX_G200[code]
             elif re.fullmatch(r"0x[0-9a-f]{4}", code):
@@ -1823,6 +1844,14 @@ def graphics(collector, hardware):
                 name = clean(card["name"])
                 if name and name != "N/A":
                     group["label"] = clean(name if "nvidia" in name.lower() else "NVIDIA " + name)
+                if collector.hardware is None:
+                    fields = products.setdefault(slot, {})
+                    if name not in ("", "N/A", "[Not Supported]"):
+                        fields["Product"] = group["label"]
+                    total = nvidia_value(card["memory.total"], 1, 1e9)
+                    used = nvidia_value(card["memory.used"], 0, 1e9)
+                    if total and (used is None or used <= total):
+                        fields["VRAM"] = f"{total:.0f} MiB"
                 for row in nvidia_rows(card, known):
                     rows.append(row)
                     if row["kind"] == "power" and row["value"] is None:
@@ -1838,6 +1867,7 @@ def graphics(collector, hardware):
             status = "sleeping" if slot in sleeping else "unavailable"
             rows.append(sample("gpu/telemetry", "GPU telemetry", "availability", None, "reading", "PCI " + slot, status))
     extra_nvidia_draw(collector, missing)
+    return products
 
 
 def add_power_totals(power, hardware):
@@ -2127,6 +2157,852 @@ def with_identity(title, suffix):
     return title[:117 - len(suffix)].rstrip() + " · " + suffix
 
 
+# Static inventory is independent of live sensor groups and DIMM probing. Only
+# request named attributes; never dump uevent, DMI tables or driver records.
+_HW_PRIVATE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|"
+                         r"(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|^(?:enx|wlx)?[0-9a-f]{12,}$", re.I | re.ASCII)
+_HW_EMPTY = {"unknown", "none", "n/a", "not specified", "default string", "to be filled by o.e.m.",
+             "to be filled by oem", "system product name", "system manufacturer", "system version",
+             "base board product name"}
+
+
+def _hw_bytes(root, file, limit=4096):
+    # Resolve class/bus links inside the supplied tree. Attribute files must be
+    # regular, not symlinks to private files, devices or blocking FIFOs.
+    parent = resolved_under(file.parent, root)
+    if not parent or parent == root:
+        return b""
+    path = parent / file.name
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return b""
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return b""
+            data = handle.read(limit + 1)
+        return data if len(data) <= limit else b""
+    except OSError:
+        return b""
+
+
+def _hw_number(raw, low, high):
+    if re.fullmatch(r"[0-9]{1,20}", raw) and low <= int(raw) <= high:
+        return int(raw)
+    return None
+
+
+def _hw_system(root, read):
+    dmi = root / "class/dmi/id"
+    types = ("", "", "", "Desktop", "Low profile desktop",
+             "Pizza box", "Mini tower", "Tower", "Portable", "Laptop",
+             "Notebook", "Handheld", "Docking station", "All-in-one", "Subnotebook",
+             "Space-saving", "Lunch box", "Main server chassis", "Expansion chassis", "Subchassis",
+             "Bus expansion chassis", "Peripheral chassis", "RAID chassis", "Rack mount", "Sealed-case PC",
+             "Multi-system chassis", "CompactPCI", "AdvancedTCA", "Blade", "Blade enclosure",
+             "Tablet", "Convertible", "Detachable", "IoT gateway", "Embedded PC",
+             "Mini PC", "Stick PC")
+    chassis = _hw_number(read(dmi, "chassis_type"), 3, len(types) - 1)
+    return {"Manufacturer": read(dmi, "sys_vendor"), "Product": read(dmi, "product_name"),
+            "Family": read(dmi, "product_family"), "Version": read(dmi, "product_version"),
+            "Chassis vendor": read(dmi, "chassis_vendor"), "Chassis type": types[chassis] if chassis else "",
+            "Chassis version": read(dmi, "chassis_version"),
+            "Device tree model": read(root, "firmware/devicetree/base/model")}
+
+
+def _hw_board(root, read):
+    dmi = root / "class/dmi/id"
+    efi = resolved_under(root / "firmware/efi", root)
+    return {"Board vendor": read(dmi, "board_vendor"), "Board": read(dmi, "board_name"),
+            "Board version": read(dmi, "board_version"), "BIOS vendor": read(dmi, "bios_vendor"),
+            "BIOS version": read(dmi, "bios_version"), "BIOS date": read(dmi, "bios_date"),
+            "BIOS release": read(dmi, "bios_release"), "EC firmware": read(dmi, "ec_firmware_release"),
+            "Boot mode": "UEFI" if efi and efi != root and efi.is_dir() else ""}
+
+
+def _hw_token(raw):
+    return raw if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}", raw) else ""
+
+
+def _hw_scaled(n, decimals, unit):
+    whole, fraction = divmod(n, 10 ** decimals)
+    return f"{whole}.{fraction:0{decimals}d}".rstrip("0").rstrip(".") + " " + unit
+
+
+def _hw_ranges(numbers):
+    out = []
+    for _, group in itertools.groupby(enumerate(numbers), lambda pair: pair[1] - pair[0]):
+        ids = [n for _, n in group]
+        out.append(str(ids[0]) if len(ids) == 1 else f"{ids[0]}-{ids[-1]}")
+    return ", ".join(out)
+
+
+def _hw_cpu(root, read, paths):
+    cpu = root / "devices/system/cpu"
+    system = root.parent if root.name == "sys" else root
+    fields, info = {}, {}
+    if not (system / "proc").is_symlink():
+        data = _hw_bytes(system, system / "proc/cpuinfo", 16 << 20)
+        for line in data.decode("utf-8", errors="replace").split("\n", 128)[:128]:
+            key, sep, value = line.partition(":")
+            key = key.strip()
+            if not line.strip() or (key == "processor" and key in info):
+                break
+            if sep:
+                info[key] = value.strip()
+    flags = info.get("flags", "").split()
+    names = (("vmx", "VT-x"), ("svm", "AMD-V"), ("hypervisor", "Hypervisor"))
+    fields["Virtualization flags"] = ", ".join(label for flag, label in names if flag in flags)
+    address = info.get("address sizes", "")
+    if re.fullmatch(r"(?:[1-5][0-9]|6[0-4]) bits physical, (?:[1-5][0-9]|6[0-4]) bits virtual", address):
+        fields["Address sizes"] = address
+    if _hw_number(info.get("CPU architecture", ""), 1, 99):
+        fields["CPU architecture"] = info["CPU architecture"]
+    switch = {"0": "Disabled", "1": "Enabled"}
+    fields["SMT active"] = switch.get(read(cpu, "smt/active"))
+    fields["Boost"] = switch.get(read(cpu, "cpufreq/boost"))
+    fields["Intel Turbo"] = {"0": "Enabled", "1": "Disabled"}.get(read(cpu, "intel_pstate/no_turbo"))
+    fields["Intel P-state"] = _hw_token(read(cpu, "intel_pstate/status"))
+    fields["AMD P-state"] = _hw_token(read(cpu, "amd_pstate/status"))
+    for key, file in (("Intel minimum performance", "intel_pstate/min_perf_pct"),
+                      ("Intel maximum performance", "intel_pstate/max_perf_pct")):
+        if (n := _hw_number(read(cpu, file), 0, 100)) is not None:
+            fields[key] = f"{n}%"
+    yield "cpu", "CPU capabilities and control", fields
+
+    # Group policies only if every observed control and limit matches.
+    groups = {}
+    policies = [(n, p) for p in paths("devices/system/cpu/cpufreq") if p.name.startswith("policy")
+                and (n := _hw_number(p.name[6:], 0, 999999)) is not None]
+    for policy, path in sorted(policies):
+        values = {"Driver": _hw_token(read(path, "scaling_driver")),
+                  "Governor": _hw_token(read(path, "scaling_governor")),
+                  "Energy preference": _hw_token(read(path, "energy_performance_preference"))}
+        for key, file in (("Base frequency", "base_frequency"), ("Hardware minimum", "cpuinfo_min_freq"),
+                          ("Hardware maximum", "cpuinfo_max_freq"), ("Policy minimum", "scaling_min_freq"),
+                          ("Policy maximum", "scaling_max_freq"), ("Firmware limit", "bios_limit"),
+                          ("AMD P-state maximum", "amd_pstate_max_freq")):
+            if n := _hw_number(read(path, file), 1, 100_000_000):
+                values[key] = _hw_scaled(n, 3, "MHz")
+        values["Boost"] = switch.get(read(path, "boost"))
+        if any(values.values()):
+            groups.setdefault(tuple(values.items()), []).append(policy)
+    for values, ids in groups.items():
+        yield "cpu", "CPU frequency policy", {"Policies": _hw_ranges(ids), **dict(values)}
+
+
+def _hw_capacity(size):
+    for div, unit in ((1 << 40, "TiB"), (1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")):
+        if size >= div:
+            if not size % div:
+                return f"{size // div} {unit}"
+            return f"{_hw_scaled(size * 100 // div, 2, unit)} ({size} B)"
+    return f"{size} B"
+
+
+def _hw_driver(root, read, device):
+    path = resolved_under(device / "driver", root)
+    if not path or path == root or path.name == "driver" or not _hw_token(path.name):
+        return {}
+    version = read(path, "module/version") or read(root, f"module/{path.name.replace('-', '_')}/version")
+    return {"Driver": path.name, "Driver version": version}
+
+
+def _hw_awake(read, device, *, cached=False):
+    # Suppress link and driver probes during runtime suspend or a transition.
+    for file, active in (("power/runtime_status", "active"), ("power_state", "D0")):
+        if os.path.lexists(device / file):
+            status = read(device, file)
+            # Class-only objects often have no PM driver. This is not suspend.
+            if status != active and not (cached and active == "active" and status == "unsupported"):
+                return False
+    return True
+
+
+def _hw_pci_devices(root, read, paths):
+    slot = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+    slots = {p.name: p for p in paths("bus/pci/devices") if slot.fullmatch(p.name)}
+    cards = {}
+    for card in paths("class/drm"):
+        if re.fullmatch(r"card[0-9]{1,5}", card.name):
+            dev = resolved_under(card / "device", root)
+            if dev and slot.fullmatch(dev.name):
+                slots.setdefault(dev.name, dev)
+                cards[dev.name] = card
+    controllers = {"0100": "SCSI controller", "0101": "IDE controller", "0104": "RAID controller",
+                   "0106": "SATA controller", "0107": "SAS controller"}
+    roles = {"0200": "Ethernet controller", "0280": "Network controller", "0401": "Audio controller",
+             "0403": "Audio controller", "0400": "Multimedia controller", "0480": "Multimedia controller",
+             "0600": "Host bridge", "0601": "ISA bridge", "0805": "SD host controller", "0c03": "USB controller",
+             "0c05": "SMBus controller", "0c80": "Serial bus controller", "1180": "Signal processor",
+             "1200": "Accelerator"}
+    for address, path in sorted(slots.items()):
+        code = read(path, "class").lower()
+        if (not code and address in cards) or display_class(code):
+            kind, title = "gpu", GPU_VENDORS.get(read(path, "vendor").lower(), "PCI") + " GPU"
+        elif not re.fullmatch(r"0x[0-9a-f]{6}", code):
+            continue
+        elif code.startswith("0x01"):
+            kind = "storage"
+            title = "NVMe controller" if code == "0x010802" else controllers.get(code[2:6], "Storage controller")
+        elif code[2:6] in roles:
+            kind, title = "pci", roles[code[2:6]]
+        else:
+            continue
+        yield kind, f"{title} {address}", path, code, cards.get(address)
+
+
+def _hw_compute(read, paths, devices):
+    # KFD location_id packs bus/device/function, not the domain or a DRM index.
+    def number(data, key, high=65535):
+        hits = [p for p in map(str.split, data.splitlines()) if p and p[0] == key]
+        if len(hits) == 1 and len(hits[0]) == 2:
+            return _hw_number(hits[0][1], 0, high)
+
+    nodes = "class/kfd/kfd/topology/nodes"
+    cards = {}
+    for node in paths(nodes):
+        if _hw_number(node.name, 0, 65535) is None:
+            continue
+        raw = read(node, "properties")
+        domain, loc, vendor, code = (number(raw, key) for key in ("domain", "location_id", "vendor_id", "device_id"))
+        if None in (domain, loc, code) or vendor != 0x1002:
+            continue
+        slot = f"{domain:04x}:{loc >> 8:02x}:{(loc >> 3) & 31:02x}.{loc & 7}"
+        cards[slot] = None if slot in cards else (node, raw, code)
+    for kind, _, device, _, _ in devices:
+        info = cards.get(device.name)
+        if kind != "gpu" or not info:
+            continue
+        node, raw, code = info
+        if (code in (0, 65535) or read(device, "vendor") != "0x1002" or
+                read(device, "device").lower() != f"0x{code:04x}" or not _hw_awake(read, device)):
+            continue
+        fields = {}
+        if target := number(raw, "gfx_target_version", 999999):
+            fields["GFX target version"] = str(target)
+        simds, per = number(raw, "simd_count"), number(raw, "simd_per_cu", 128)
+        if simds and per and simds % per == 0:
+            fields.update({"Compute units": str(simds // per), "SIMDs per CU": str(per)})
+        if (wave := number(raw, "wave_front_size", 64)) in (32, 64):
+            fields["Wavefront size"] = str(wave)
+        banks = set()
+        for bank in paths(f"{nodes}/{node.name}/mem_banks"):
+            if _hw_number(bank.name, 0, 65535) is None:
+                continue
+            data = read(bank, "properties")
+            if number(data, "heap_type", 5) in (1, 2):  # public/private framebuffer, not system RAM
+                banks.add((number(data, "width", 65536), number(data, "mem_clk_max", 100000)))
+        if len(banks) == 1:
+            width, clock = banks.pop()
+            if width:
+                fields["VRAM bus width"] = f"{width} bits"
+            if clock:
+                fields["Memory clock maximum"] = f"{clock} MHz"
+        yield "gpu", f"AMD compute {device.name}", fields
+
+
+def _hw_gpu(read, path, card):
+    fields = {"Product": read(path, "product_name"), "Boot display": {"0": "No", "1": "Yes"}.get(read(path, "boot_vga"))}
+    for key, file in (("VRAM", "mem_info_vram_total"), ("GTT", "mem_info_gtt_total"),
+                      ("CPU-visible VRAM", "mem_info_vis_vram_total")):
+        if n := _hw_number(read(path, file), 1, 1 << 60):
+            fields[key] = _hw_capacity(n)
+    fields["VRAM vendor"] = read(path, "mem_info_vram_vendor")
+    fields["VBIOS"] = read(path, "vbios_version")
+    fields["VBIOS build"] = read(path, "vbios_build")
+    # These are state tables, not live clocks. Ignore the selected-state marker.
+    for key, file in (("Core clock states", "pp_dpm_sclk"), ("Memory clock states", "pp_dpm_mclk"),
+                      ("SoC clock states", "pp_dpm_socclk"), ("Fabric clock states", "pp_dpm_fclk")):
+        states = []
+        for line in read(path, file).split("\n"):
+            found = re.fullmatch(r"[0-9]{1,3}:[ \t]*([0-9]{1,6})[ \t]*[Mm][Hh][Zz](?:[ \t]*\*)?", line.strip())
+            if found and (mhz := _hw_number(found[1], 1, 100000)) and mhz not in states:
+                states.append(mhz)
+        if states:
+            fields[key] = ", ".join(map(str, states)) + " MHz"
+    if card:
+        for key, file in (("GT minimum", "gt_RPn_freq_mhz"), ("GT efficient", "gt_RP1_freq_mhz"),
+                          ("GT maximum", "gt_RP0_freq_mhz"), ("GT boost", "gt_boost_freq_mhz")):
+            if n := _hw_number(read(card, file), 1, 100000):
+                fields[key] = f"{n} MHz"
+    return fields
+
+
+def _hw_pci(root, read, devices, requested, products=None):
+    for kind, title, path, code, card in devices:
+        if kind != requested:
+            continue
+        fields = {}
+        for key, vid, did in (("PCI ID", "vendor", "device"), ("Subsystem ID", "subsystem_vendor", "subsystem_device")):
+            vendor, device = read(path, vid).lower(), read(path, did).lower()
+            if vendor != "0x0000" and all(re.fullmatch(r"0x[0-9a-f]{4}", x) and x != "0xffff" for x in (vendor, device)):
+                fields[key] = f"{vendor[2:]}:{device[2:]}"
+        rev = read(path, "revision").lower()
+        if re.fullmatch(r"0x[0-9a-f]{2}", rev):
+            fields["Revision"] = rev
+        fields["PCI class"] = code
+        fields.update(_hw_driver(root, read, path))
+        status = read(path, "power/runtime_status")
+        if status in ("active", "suspended", "suspending", "resuming", "unsupported", "error"):
+            fields["Runtime power"] = status
+        if _hw_awake(read, path):
+            for key, prefix in (("PCIe current", "current"), ("PCIe maximum", "max")):
+                speed = read(path, f"{prefix}_link_speed")
+                width = read(path, f"{prefix}_link_width")
+                parts = []
+                if match := re.fullmatch(r"(2\.5|(?:5|8|16|32|64|128)(?:\.0)?) GT/s(?: PCIe)?", speed):
+                    parts.append(match[1] + " GT/s")
+                if width in ("1", "2", "4", "8", "12", "16", "32"):
+                    parts.append("x" + width)
+                fields[key] = " ".join(parts)
+            if kind == "gpu":
+                fields.update((products or {}).get(path.name, {}))
+                fields.update((k, v) for k, v in _hw_gpu(read, path, card).items() if v)
+        yield kind, title, fields
+
+
+def _hw_edid(data):
+    # Only decode the checksummed base block and its model descriptor, never
+    # the numeric serial, serial descriptor or arbitrary strings/extensions.
+    b = data[:128]
+    if (len(b) != 128 or b[:8] != bytes.fromhex("00 ff ff ff ff ff ff 00") or sum(b) % 256
+            or b[18] != 1 or b[19] > 4):
+        return {}
+    fields = {"EDID": f"1.{b[19]}"}
+    code = int.from_bytes(b[8:10], "big")
+    letters = [(code >> shift) & 31 for shift in (10, 5, 0)]
+    if code < 0x8000 and all(1 <= n <= 26 for n in letters):
+        fields["Manufacturer"] = "".join(chr(64 + n) for n in letters)
+    fields["Product code"] = f"0x{int.from_bytes(b[10:12], 'little'):04x}"
+    for start in range(54, 126, 18):
+        desc = b[start:start + 18]
+        if desc[:5] == b"\0\0\0\xfc\0":
+            model = re.split(rb"[\x00\n]", desc[5:], maxsplit=1)[0]
+            if all(32 <= v <= 126 for v in model):
+                fields["Model"] = model.decode("ascii")
+                break
+    if 1 <= b[17] <= 120:
+        fields["Model year" if b[16] == 255 else "Manufacture year"] = str(1990 + b[17])
+    if b[21] and b[22]:
+        fields["Size"] = f"{b[21]} x {b[22]} cm"
+    depth = (b[20] >> 4) & 7
+    if b[19] == 4 and b[20] & 0x80 and 1 <= depth <= 6:
+        fields["Digital input depth"] = f"{4 + depth * 2} bits per channel"
+    d = b[54:72]
+    h, v = d[2] + ((d[4] >> 4) << 8), d[5] + ((d[7] >> 4) << 8)
+    if any(d[:2]) and not d[17] & 128 and h and v:
+        fields["First detailed timing"] = f"{h}x{v}"
+    return fields
+
+
+def _hw_displays(root, read, paths):
+    for path in paths("class/drm"):
+        match = re.fullmatch(r"(card[0-9]{1,5})-[A-Za-z0-9-]{1,40}-[0-9]{1,5}", path.name)
+        if not match:
+            continue
+        card = root / "class/drm" / match[1]
+        devices = [resolved_under(p, root) for p in (path, path / "device", card, card / "device")]
+        if (any(p and p != root and not _hw_awake(read, p, cached=True) for p in devices)
+                or read(path, "status") != "connected"):
+            continue
+        fields = {"Status": "connected"}
+        enabled = read(path, "enabled")
+        if enabled in ("enabled", "disabled"):
+            fields["Enabled"] = enabled
+        fields.update(_hw_edid(_hw_bytes(root, path / "edid", 32768)))
+        seen, modes, number = set(), "", 1
+        for mode in map(str.strip, read(path, "modes").split("\n")):
+            res = re.fullmatch(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})i?", mode)
+            if not res or int(res[1]) > 65535 or int(res[2]) > 65535 or mode in seen:
+                continue
+            seen.add(mode)
+            if len(modes) + len(mode) + 2 > 120:
+                fields["Modes" if number == 1 else f"Modes {number}"] = modes
+                modes, number = "", number + 1
+            modes += (", " if modes else "") + mode
+        fields["Modes" if number == 1 else f"Modes {number}"] = modes
+        yield "display", f"Display {path.name}", fields
+
+
+def _hw_disks(root, read, paths):
+    for path in paths("class/block") or paths("block"):
+        disk = re.fullmatch(r"[hsv]d[a-z]{1,4}|xvd[a-z]{1,4}|dasd[a-z]{1,4}|(nvme[0-9]{1,6})(?:c[0-9]{1,6})?"
+                            r"n[0-9]{1,8}|(?:mmcblk|pmem|sr)[0-9]{1,6}", path.name)
+        if not disk or (path / "partition").exists():
+            continue
+        fields = {}
+        sources = [path / "device"]
+        if disk[1]:
+            sources.append(root / "class/nvme" / disk[1])
+        devices = [dev for p in sources if (dev := resolved_under(p, root)) and dev != root]
+        if _hw_awake(read, path, cached=True) and all(_hw_awake(read, dev, cached=True) for dev in devices):
+            for key, files in (("Vendor", ("vendor",)), ("Model", ("model", "name")),
+                               ("Firmware", ("firmware_rev", "rev", "fwrev")), ("Transport", ("transport",))):
+                fields[key] = next((v for dev in devices for file in files if (v := read(dev, file))), "")
+            if devices:
+                fields.update(_hw_driver(root, read, devices[0]))
+        # Kernel sector count always uses 512 B units, including on 4Kn media.
+        if n := _hw_number(read(path, "size"), 1, (2**64 - 1) // 512):
+            fields["Capacity"] = _hw_capacity(n * 512)
+        for key, file in (("Logical sector", "queue/logical_block_size"), ("Physical sector", "queue/physical_block_size")):
+            n = _hw_number(read(path, file), 512, 1 << 20)
+            if n and not n & (n - 1):
+                fields[key] = f"{n} B"
+        for key, file in (("Rotational", "queue/rotational"), ("Removable", "removable"), ("Read-only", "ro")):
+            fields[key] = {"0": "No", "1": "Yes"}.get(read(path, file))
+        cache = read(path, "queue/write_cache")
+        if cache in ("write back", "write through"):
+            fields["Write cache"] = cache
+        if n := _hw_number(read(path, "queue/discard_max_bytes"), 1, 2**64 - 1):
+            fields["Discard maximum"] = _hw_capacity(n)
+        yield "storage", f"Disk {path.name}", fields
+
+
+def _hw_network(root, read, paths):
+    index = 0
+    for path in paths("class/net"):
+        dev = resolved_under(path / "device", root)
+        if not dev or dev == root:
+            continue
+        # Predictable interface names may embed a MAC address. Use ordinals.
+        index += 1
+        wireless = any(resolved_under(path / key, root) not in (None, root) for key in ("wireless", "phy80211"))
+        types = {"1": "Ethernet", "32": "InfiniBand", "280": "CAN", "512": "PPP"}
+        fields = {"Type": "Wi-Fi" if wireless else types.get(read(path, "type"))}
+        fields.update(_hw_driver(root, read, dev))
+        if PCI.fullmatch(dev.name) and dev.name[8] in "01":
+            fields["PCI function"] = dev.name
+        state = read(path, "operstate")
+        if state in ("up", "down", "dormant", "testing", "lowerlayerdown", "notpresent"):
+            fields["Link state"] = state
+        if state == "up" and _hw_awake(read, dev):
+            if n := _hw_number(read(path, "speed"), 1, 10_000_000):
+                fields["Speed"] = f"{n} Mb/s"
+            duplex = read(path, "duplex")
+            if duplex in ("full", "half"):
+                fields["Duplex"] = duplex
+        if n := _hw_number(read(path, "mtu"), 1, 1 << 20):
+            fields["MTU"] = str(n)
+        yield "network", f"Network adapter {index}", fields
+
+
+def _hw_audio(root, read, paths):
+    sound = paths("class/sound")
+    codecs = {}
+    for path in sound + paths("bus/hdaudio/devices"):
+        if match := re.fullmatch(r"(?:hw|hdaudio)C([0-9]{1,4})D([0-9]{1,3})", path.name):
+            codecs.setdefault(match[1], []).append((match[2], path))
+    for path in sound:
+        card = re.fullmatch(r"card([0-9]{1,4})", path.name)
+        if not card:
+            continue
+        fields = {"Card": _hw_token(read(path, "id"))}
+        dev = resolved_under(path / "device", root)
+        if dev and dev != root:
+            fields.update(_hw_driver(root, read, dev))
+            if PCI.fullmatch(dev.name) and dev.name[8] in "01":
+                fields["PCI function"] = dev.name
+        if not dev or dev == root or _hw_awake(read, dev, cached=True):
+            for number, codec in codecs.get(card[1], []):
+                key = f"Codec {number}"
+                if key not in fields and (name := read(codec, "chip_name")):
+                    fields[key] = f"{read(codec, 'vendor_name')} {name}".strip()
+        yield "audio", f"Sound card {card[1]}", fields
+
+
+def _hw_usb(read, paths):
+    for path in paths("bus/usb/devices"):
+        if not re.fullmatch(r"[0-9]{1,4}-[0-9]{1,3}(?:\.[0-9]{1,3}){0,6}", path.name):
+            continue
+        vendor, product = read(path, "idVendor").lower(), read(path, "idProduct").lower()
+        if not all(re.fullmatch(r"[0-9a-f]{4}", x) for x in (vendor, product)):
+            continue
+        fields = {"USB ID": f"{vendor}:{product}", "Manufacturer": read(path, "manufacturer"),
+                  "Product": read(path, "product")}
+        speed = read(path, "speed")
+        if speed in ("1.5", "12", "480", "5000", "10000", "20000", "40000", "80000", "120000"):
+            fields["Speed"] = f"{speed} Mb/s"
+        version = read(path, "version")
+        if re.fullmatch(r"[1-9]\.[0-9]{2}", version):
+            fields["USB version"] = version
+        for key, file, width in (("Device release", "bcdDevice", 4), ("Device class", "bDeviceClass", 2)):
+            raw = read(path, file).lower()
+            if len(raw) == width and re.fullmatch(r"[0-9a-f]+", raw):
+                fields[key] = "0x" + raw
+        if n := _hw_number(read(path, "bNumInterfaces"), 1, 255):
+            fields["Interfaces"] = str(n)
+        power = read(path, "bMaxPower")
+        if power.endswith("mA") and (n := _hw_number(power[:-2].strip(), 0, 10000)) is not None:
+            fields["Declared maximum"] = f"{n} mA"
+        yield "usb", f"USB {path.name}", fields
+
+
+def _hw_batteries(read, paths):
+    index = 0
+    for path in paths("class/power_supply"):
+        if read(path, "type") != "Battery" or read(path, "present") == "0":
+            continue
+        index += 1
+        fields = {"Manufacturer": read(path, "manufacturer"), "Model": read(path, "model_name"),
+                  "Technology": read(path, "technology")}
+        for key, file, unit in (("Design energy", "energy_full_design", "Wh"), ("Full energy", "energy_full", "Wh"),
+                                ("Design charge", "charge_full_design", "Ah"), ("Full charge", "charge_full", "Ah"),
+                                ("Design minimum", "voltage_min_design", "V"), ("Design maximum", "voltage_max_design", "V")):
+            if n := _hw_number(read(path, file), 1, 1_000_000_000_000):
+                fields[key] = _hw_scaled(n, 6, unit)
+        if (count := _hw_number(read(path, "cycle_count"), 0, 10_000_000)) is not None:
+            fields["Cycle count"] = str(count)
+        yield "battery", f"Battery {index}", fields
+
+
+def hardware_inventory(sysfs, products):
+    if Path(sysfs).is_symlink():
+        return [], False
+    root = Path(sysfs).resolve()
+    truncated = False
+    sections = []
+    remaining = 512
+
+    def read(directory, name):
+        try:
+            return _hw_bytes(root, directory / name).decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return ""
+
+    def paths(relative):
+        nonlocal truncated
+        directory = resolved_under(root / relative, root)
+        if not directory or directory == root:
+            return []
+        try:
+            with os.scandir(directory) as scan:
+                names = [entry.name for entry in itertools.islice(scan, 2049)]
+        except OSError:
+            return []
+        truncated |= len(names) > 2048
+        return [directory / name for name in sorted(names[:2048])
+                if resolved_under(directory / name, root) not in (None, root)]
+
+    def label(raw):
+        # Check for identifiers before clipping, even across the 120-character boundary.
+        value = clean("".join(c for c in raw if c.isascii() or c.isalnum() or c.isspace()
+                              or c in "®™©×°µ–—…"), len(raw))
+        if not value or value.lower() in _HW_EMPTY or _HW_PRIVATE.search(value):
+            return ""
+        return value
+
+    def field_lines(raw):
+        nonlocal truncated
+        line = ""
+        for word in label(raw).split():
+            if line and len(line) + len(word) + 1 > 120:
+                yield line
+                line = ""
+            truncated |= len(word) > 120
+            line += (" " if line else "") + word[:120]
+        if line:
+            yield line
+
+    def items():
+        yield "system", "System and chassis", _hw_system(root, read)
+        yield from _hw_cpu(root, read, paths)
+        yield "board", "Motherboard and firmware", _hw_board(root, read)
+        devices = list(_hw_pci_devices(root, read, paths))
+        yield from _hw_pci(root, read, devices, "gpu", products)
+        yield from _hw_compute(read, paths, devices)
+        yield from _hw_displays(root, read, paths)
+        yield from _hw_disks(root, read, paths)
+        yield from _hw_pci(root, read, devices, "storage")
+        yield from _hw_network(root, read, paths)
+        yield from _hw_audio(root, read, paths)
+        yield from _hw_usb(read, paths)
+        yield from _hw_batteries(read, paths)
+        yield from _hw_pci(root, read, devices, "pci")
+
+    for kind, title, fields in items():
+        title = label(title)
+        truncated |= len(title) > 120
+        title = title[:120]
+        pairs = []
+        for key, raw in fields.items():
+            if not raw:
+                continue
+            for n, value in enumerate(field_lines(raw), 1):
+                field = key if n == 1 else f"{key} ({n})"
+                if field.isascii() and 0 < len(field) <= 48:
+                    pairs.append([field, value])
+        if not title or not pairs:
+            continue
+        if len(sections) == 64 or not remaining:
+            truncated = True
+            break
+        limit = min(24, remaining)
+        truncated |= len(pairs) > limit
+        sections.append({"kind": kind, "title": title, "fields": pairs[:limit]})
+        remaining -= min(limit, len(pairs))
+    return sections, truncated
+
+
+# A snapshot retains only the previous counters. In particular, missing devices
+# must warm up again, not inherit a rate measured across their absence.
+def usage_number(raw):
+    if re.fullmatch(r"[0-9]{1,20}", raw) and int(raw) < 1 << 64:
+        return int(raw)
+
+
+def usage_text(path, limit=4096):
+    # Class links are resolved separately under sysfs. Never follow a fixture's
+    # proc directory or an attribute link into another tree.
+    if resolved_under(path, path.parent) == path:
+        return read_text(path, limit)
+    return ""
+
+
+def memory_usage(proc):
+    fields = {}
+    for line in usage_text(proc / "meminfo", 65536).splitlines():
+        key, _, raw = line.partition(":")
+        if key not in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+            continue
+        parts = raw.split()
+        fields[key] = usage_number(parts[0]) if key not in fields and parts[1:] == ["kB"] else None
+    group = make_group("memory:usage", "memory", "System memory", "/proc/meminfo")
+    for prefix, total_key, free_key, free_label in (
+            ("Memory", "MemTotal", "MemAvailable", "available"), ("Swap", "SwapTotal", "SwapFree", "free")):
+        total, free = fields.get(total_key), fields.get(free_key)
+        if total is None or free is None or not 0 < total <= 1_024_000_000_000 or free > total:
+            continue
+        # Linux meminfo's kB are KiB. MemFree alone is not MemAvailable.
+        source = f"/proc/meminfo · {total_key} / {free_key}"
+        for suffix, kind, value in (("load", "percent", 100.0 * (total - free) / total),
+                                    ("used", "mib", (total - free) / 1024), (free_label, "mib", free / 1024)):
+            group["sensors"].append(sample(f"{prefix.lower()}:{suffix}", f"{prefix} {suffix}", kind,
+                                           value, "reading", source))
+    return group
+
+
+def cpu_ticks(line):
+    # guest and guest_nice are already included in user and nice.
+    ticks = tuple(usage_number(field) for field in line.split()[1:9])
+    if len(ticks) == 8 and all(n is not None and n < 1 << 63 for n in ticks):
+        return ticks
+
+
+def cpu_threads(sysfs, lines):
+    base = sysfs / "devices/system/cpu"
+    threads = {}
+    for line in lines:
+        key = line.split(None, 1)[0]
+        cpu = cpu_number(key[3:])
+        ticks = cpu_ticks(line)
+        if cpu is None or ticks is None or cpu in threads or len(threads) >= 4096:
+            return {}
+        directory = base / f"cpu{cpu}/topology"
+        core = tuple(cpu_number(usage_text(directory / attr)) for attr in ("physical_package_id", "die_id", "core_id"))
+        if None in core:
+            return {}  # An unidentified thread could be a sibling of any core.
+        threads[cpu] = (core, ticks)
+    online = usage_text(base / "online")
+    if online and cpu_numbers(online) != sorted(threads):
+        return {}
+    return threads
+
+
+def tick_delta(before, after):
+    if before is None:
+        return None
+    changes = [b - a for a, b in zip(before, after)]
+    # iowait can go backwards. A regression or wrap in any used column
+    # invalidates this interval even if the sum still advanced.
+    total = sum(changes)
+    if min(changes) < 0 or not total:
+        return None
+    return total, total - changes[3] - changes[4], changes[4], changes[7]
+
+
+def cpu_usage(sysfs, proc, previous, current, extra):
+    lines = [line for line in usage_text(proc / "stat", 1 << 20).splitlines() if line.startswith("cpu")]
+    aggregate = [line for line in lines if line.split(None, 1)[0] == "cpu"]
+    if len(aggregate) != 1 or not (ticks := cpu_ticks(aggregate[0])):
+        return False
+    threads = cpu_threads(sysfs, (line for line in lines if line != aggregate[0]))
+    current["cpu"], current["threads"] = ticks, threads
+    old = previous.get("threads", {})
+    same = threads.keys() == old.keys() and all(core == old[n][0] for n, (core, _) in threads.items())
+    packages, cores, dies = {}, {}, {}
+    for n, (core, counters) in threads.items():
+        socket, die, _ = core
+        delta = tick_delta(old[n][1], counters) if same else None
+        dies.setdefault(socket, set()).add(die)
+        for totals, key in ((packages, socket), (cores, core)):
+            prior = totals.get(key, (0, 0))
+            totals[key] = (prior[0] + delta[0], prior[1] + delta[1]) if prior and delta else None
+
+    def package(socket):
+        return make_group(f"cpu:package:{socket}", "cpu", f"CPU package {socket}", "/proc/stat")
+
+    def percent(key, label, delta, field=1):
+        value = 100.0 * delta[field] / delta[0] if delta else None
+        return sample(key, label, "percent", value, "counter", "/proc/stat", "warming")
+
+    summary = (package(next(iter(packages))) if len(packages) == 1
+               else make_group("cpu:usage", "cpu", "CPU utilization", "/proc/stat"))
+    total = tick_delta(previous.get("cpu"), ticks)
+    summary["sensors"] = [percent("usage:cpu", "Total CPU usage", total),
+                          percent("usage:iowait", "CPU I/O wait", total, 2),
+                          percent("usage:steal", "CPU steal time", total, 3)]
+    extra.insert(0, summary)
+    if len(packages) > 1:
+        for socket in sorted(packages)[:16]:
+            group = package(socket)
+            group["sensors"].append(percent("usage:package", "Package CPU usage", packages[socket]))
+            extra.append(group)
+    for socket, die, core in sorted(cores)[:128]:
+        label = f"Core {core} usage" if len(dies[socket]) == 1 else f"Die {die} core {core} usage"
+        group = package(socket)
+        group["sensors"].append(percent(f"usage:core:{socket}:{die}:{core}", label, cores[socket, die, core]))
+        extra.append(group)
+    return len(cores) > 128 or len(packages) > 16
+
+
+def disk_usage(path):
+    if not re.fullmatch(r"(?:[sh]d[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|pmem[0-9]+)", path.name):
+        return None
+    dev = usage_text(path / "dev")
+    match = re.fullmatch(r"([1-9][0-9]{0,3}):([0-9]{1,7})", dev)
+    if (not match or int(match[1]) > 4095 or int(match[2]) > 1048575 or (path / "partition").exists()
+            or usage_text(path / "queue/iostats") == "0"):
+        return None
+    fields = usage_text(path / "stat").split()
+    if len(fields) not in (11, 15, 17):
+        return None
+    # Block statistics always count 512-byte sectors, even on 4K drives.
+    counts = tuple(usage_number(fields[i]) for i in (2, 6, 9))
+    specs = (("read", "Read rate", 2048, "block/stat · sectors read"),
+             ("write", "Write rate", 2048, "block/stat · sectors written"),
+             ("busy", "Drive utilization", 10, "block/stat · I/O milliseconds"))
+    return make_group(f"storage:usage:{dev}", "storage", f"Drive {dev}", "Block I/O"), counts, specs
+
+
+def network_usage(path):
+    index = usage_number(usage_text(path / "ifindex"))
+    if not index or index > 2147483647 or usage_text(path / "type") != "1":
+        return None
+    counts = tuple(usage_number(usage_text(path / "statistics" / key)) for key in ("rx_bytes", "tx_bytes"))
+    specs = (("rx", "Receive rate", 1048576, "net/statistics/rx_bytes"),
+             ("tx", "Transmit rate", 1048576, "net/statistics/tx_bytes"))
+    return make_group(f"network:usage:{index}", "other", f"Network adapter {index}", "Network I/O"), counts, specs
+
+
+def io_usage(sysfs, now, previous, current, extra):
+    clipped = False
+    virtual = sysfs / "devices/virtual"
+    block = sysfs / "class/block"
+    for base, reader in ((block if block.is_dir() else sysfs / "block", disk_usage),
+                         (sysfs / "class/net", network_usage)):
+        seen = set()
+        if not resolved_under(base, sysfs):
+            continue
+        for entry in entries(base):
+            path = resolved_under(entry, sysfs)
+            device = resolved_under(path / "device", sysfs) if path else None
+            if (not device or not device.is_dir() or path.is_relative_to(virtual) or device.is_relative_to(virtual)
+                    or any(re.fullmatch(r"virtio[0-9]+", part) for part in device.relative_to(sysfs).parts)):
+                continue
+            result = reader(path)
+            if not result:
+                continue
+            group, counts, specs = result
+            if None in counts or group["id"] in seen:
+                continue
+            if len(seen) == 8:
+                clipped = True
+                break
+            seen.add(group["id"])
+            # Only numeric public IDs leave the collector. Paths and diskseq
+            # are private continuity checks, never labels or sources.
+            key = (group["id"], path, device, usage_text(path / "diskseq") if reader is disk_usage else "")
+            current[key] = now, counts
+            then, old = previous.get(key, (now, counts))
+            elapsed = now - then
+            valid = 0.2 <= elapsed <= 8 and all(b >= a for a, b in zip(old, counts))
+            for a, b, (name, label, divisor, source) in zip(old, counts, specs):
+                value = (b - a) / (elapsed * divisor) if valid else None
+                kind = "percent" if name == "busy" else "mib_per_sec"
+                if value is None or value <= (100 if name == "busy" else 1e9):
+                    group["sensors"].append(sample(name, label, kind, value, "counter", source, "warming"))
+            extra.append(group)
+    return clipped
+
+
+def battery_usage(supplies, groups, extra):
+    count = 0
+    for key, path in supplies.items():
+        if (usage_text(path / "type") != "Battery" or usage_text(path / "present") not in ("", "1")
+                or usage_text(path / "scope") == "Device" or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,23}", key)):
+            continue
+        group = make_group(f"supply:{key}", "supply", f"Battery · {key}", "power_supply")
+        original = next((g for g in groups if g["id"] == group["id"]), None)
+        if original:
+            original["sensors"] = [r for r in original["sensors"] if r["id"] != "capacity"
+                                   or (r["value"] is not None and 0 <= r["value"] <= 100)]
+        capacity = original and any(r["id"] == "capacity" for r in original["sensors"])
+        wear = False
+        for prefix in ("energy", "charge"):
+            full = usage_number(usage_text(path / f"{prefix}_full"))
+            if not full:
+                continue
+            now = usage_number(usage_text(path / f"{prefix}_now"))
+            design = usage_number(usage_text(path / f"{prefix}_full_design"))
+            if not capacity and now is not None and now <= full:
+                source = f"power_supply/{prefix}_now / {prefix}_full"
+                group["sensors"].append(sample("capacity", "Charge level", "percent", 100.0 * now / full, "reading", source))
+                capacity = True
+            if not wear and design and full <= design:
+                source = f"power_supply/{prefix}_full / {prefix}_full_design"
+                group["sensors"].append(sample("wear", "Battery wear", "percent", 100.0 * (design - full) / design,
+                                               "reading", source))
+                wear = True
+        if group["sensors"]:
+            if count == 8:
+                return True
+            count += 1
+            extra.append(group)
+    return False
+
+
+def add_usage(collector, groups, supplies):
+    proc = collector.cpuinfo.parent
+    current = {}
+    extra = [memory_usage(proc)]
+    clipped = io_usage(collector.sysfs, collector.clock(), collector.usage, current, extra)
+    clipped |= battery_usage(supplies, groups, extra)
+    clipped |= cpu_usage(collector.sysfs, proc, collector.usage, current, extra)
+    collector.usage = current
+    # Reserve existing sensor and group slots first, before the global sort.
+    groups[:] = [g for g in groups if g["sensors"] and not (g["id"] == "cpu:identity" and "cpu" in current)]
+    known = {g["id"]: g for g in groups}
+    room = max(0, MAX_SENSORS - sum(len(g["sensors"]) for g in groups))
+    for group in extra:
+        if not group["sensors"]:
+            continue
+        target = known.get(group["id"])
+        if not room or (not target and len(groups) >= MAX_GROUPS):
+            clipped = True
+            continue
+        rows = group["sensors"][:room]
+        clipped |= len(rows) != len(group["sensors"])
+        room -= len(rows)
+        if target:
+            target["sensors"].extend(rows)
+        else:
+            group["sensors"] = rows
+            known[group["id"]] = group
+            groups.append(group)
+    return clipped
+
+
 class Collector:
     def __init__(self, sysfs=Path("/sys"), clock=time.monotonic):
         self.sysfs = Path(sysfs).resolve()
@@ -2135,6 +3011,7 @@ class Collector:
         self.rapl_cache = RAPL_CACHE if self.sysfs == Path("/sys") else None
         self.energy = {}
         self.hwmon_energy = {}
+        self.usage = {}
         system = self.sysfs.parent if self.sysfs.name == "sys" else self.sysfs
         runtime = Path("/run/user") / str(os.geteuid()) if self.sysfs == Path("/sys") else system / "run"
         self.bmc_cache = runtime / "hwinfo-bmc/sensors.json"
@@ -2142,6 +3019,7 @@ class Collector:
         fields = cpu_fields(self.cpuinfo)
         self.cpu = cpu_identity(fields)
         self.cpu_packages = cpu_packages(self.sysfs, self.cpuinfo)
+        self.hardware = None
         self.base_ratio = base_ratio({k: clean(v) for k, v in fields.items()})
         self.amd_names = {}
         self.nvidia_query = None
@@ -2761,7 +3639,9 @@ class Collector:
                 if group["kind"] == "board":
                     group["label"] = with_identity(group["label"], self.chipset)
                     group["detail"] = with_identity(group["detail"], self.bridges)
-        graphics(self, hardware)
+        products = graphics(self, hardware)
+        if self.hardware is None:
+            self.hardware, self.hardware_truncated = hardware_inventory(self.sysfs, products)
         add_power_totals(power, hardware)
         packages = [group for group in power if re.fullmatch(r"CPU package [0-9]+", group["label"])]
         profile_package = (packages[0] if len(packages) == 1 and packages[0]["id"].startswith("powercap:intel-rapl:")
@@ -2785,8 +3665,9 @@ class Collector:
         remote = bmc_group(self.bmc_cache, self.boot_ms())
         if remote:
             hardware.append(remote)
-        groups = sorted((group for group in itertools.chain(power, hardware, self.power_supplies(supplies))
-                         if group["sensors"]), key=lambda group: (GROUP_ORDER[group["kind"]], group["id"]))
+        groups = power + hardware + list(self.power_supplies(supplies))
+        usage_clipped = add_usage(self, groups, supplies)
+        groups.sort(key=lambda group: (GROUP_ORDER[group["kind"]], group["id"]))
         count = 0
         kept = []
         for group in groups[:MAX_GROUPS]:
@@ -2798,10 +3679,12 @@ class Collector:
             count += min(available, len(rows))
             kept.append({**group, "sensors": rows[:available]})
         result = {"version": VERSION, "groups": kept,
-                  "truncated": len(kept) != len(groups)
+                  "truncated": usage_clipped or self.hardware_truncated or len(kept) != len(groups)
                   or count != sum(len(group["sensors"]) for group in groups)}
         if self.cpu_packages:
             result["cpuPackages"] = self.cpu_packages
+        if self.hardware:
+            result["hardware"] = [{**s, "fields": [pair.copy() for pair in s["fields"]]} for s in self.hardware]
         return result
 
 

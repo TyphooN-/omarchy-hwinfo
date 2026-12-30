@@ -17,6 +17,7 @@ Ui.KeyboardPanel {
   property int tick: 0
   property string failure: ""
   property var cpuPackages: []
+  property var hardware: []
   property var memoryData: null
   property bool memoryRequested: false
   property bool memoryFailed: false
@@ -26,8 +27,11 @@ Ui.KeyboardPanel {
   readonly property int cellWidth: Math.min(Commons.Style.space(84), Math.floor(contentWidth * 0.125))
   readonly property int rowHeight: Math.max(Commons.Style.space(38), Commons.Style.font.body + Commons.Style.font.caption + 8)
   readonly property bool compact: cellWidth < Commons.Style.space(65)
-  readonly property bool showCpuDetails: sensorView === "cpu" && cpuPackages.length > 0 && !failure
+  readonly property var hardwareSections: Model.hardwareForView(hardware, sensorView)
+  readonly property bool hasHardware: hardwareSections.length > 0
+  readonly property bool showCpuDetails: sensorView === "cpu" && (cpuPackages.length > 0 || hasHardware) && !failure
   readonly property bool showMemory: sensorView === "memory"
+  readonly property bool hasDetails: showCpuDetails || showMemory || hasHardware
   readonly property var views: ["electrical", "temperature", "all", "memory", "cpu", "graphics"]
   readonly property var memoryTotals: memoryData ? Model.memorySummary(memoryData) : null
   readonly property var controller: memoryData ? memoryData.controller : null
@@ -79,6 +83,8 @@ Ui.KeyboardPanel {
     if (!data) return
     watchdog.restart()
     if (!latest) cpuPackages = data.cpuPackages || []
+    // Don't rebuild the inventory (or lose its scroll position) on each live reading.
+    if (data.hardware && JSON.stringify(data.hardware) !== JSON.stringify(hardware)) hardware = data.hardware
     latest = data
     tick++
     stats = Model.sampleStats(data, stats, tick)
@@ -117,6 +123,7 @@ Ui.KeyboardPanel {
       failure = ""
       latest = null
       cpuPackages = []
+      hardware = []
       stats = Object.create(null)
       tick = 0
       memoryData = null
@@ -210,24 +217,91 @@ Ui.KeyboardPanel {
     }
   }
 
+  component HardwareDetails: ColumnLayout {
+    id: hardwareDetails
+    property alias button: disclosure
+    property bool folded: false
+    visible: root.hasHardware
+    Layout.fillWidth: true
+    spacing: Commons.Style.space(6)
+    Ui.Button {
+      id: disclosure
+      Layout.fillWidth: true
+      leftAlign: true
+      foreground: root.fg
+      focusable: true
+      text: strings.t("hardwareTitle")
+      iconText: hardwareDetails.folded ? (Commons.I18n.rightToLeft ? "‹" : "›") : "⌄"
+      tooltipText: strings.t("hardwareTip")
+      Accessible.role: Accessible.Button
+      Accessible.name: text
+      Accessible.description: tooltipText
+      Accessible.onPressAction: clicked()
+      onClicked: {
+        hardwareDetails.folded = !hardwareDetails.folded
+        Qt.callLater(root.loadedContent.alignHardware)
+      }
+      onActiveFocusChanged: if (activeFocus) Qt.callLater(root.loadedContent.alignHardware)
+    }
+    Repeater {
+      model: hardwareDetails.folded ? [] : root.hardwareSections
+      ColumnLayout {
+        id: section
+        required property var modelData
+        Layout.fillWidth: true
+        spacing: Commons.Style.space(3)
+        MemoryBand { text: section.modelData.title }
+        Repeater {
+          model: section.modelData.fields
+          RowLayout {
+            id: field
+            required property var modelData
+            Layout.fillWidth: true
+            Layout.leftMargin: Commons.Style.space(8)
+            Layout.rightMargin: Commons.Style.space(8)
+            spacing: Commons.Style.space(8)
+            MemoryLabel {
+              Layout.fillWidth: false
+              Layout.preferredWidth: Commons.Style.space(root.compact ? 132 : 170)
+              Layout.alignment: Qt.AlignTop
+              text: field.modelData[0]
+            }
+            MemoryLabel {
+              Layout.alignment: Qt.AlignTop
+              color: root.fg
+              text: field.modelData[1]
+            }
+          }
+        }
+      }
+    }
+  }
+
   content: Ui.PanelKeyCatcher {
     id: pane
     anchors.fill: parent
     implicitHeight: layout.implicitHeight
 
     readonly property bool atStart: list.atYBeginning
+    readonly property Item hardwareBlock: !root.hasHardware ? null
+      : (root.showCpuDetails ? list.headerItem : list.footerItem)?.hardwareBlock ?? null
+    readonly property bool hardwareFocused: !!hardwareBlock && hardwareBlock.button.activeFocus
+    function alignHardware() {
+      if (hardwareBlock) scrollBy(hardwareBlock.mapToItem(list, 0, 0).y)
+    }
     function scrollToStart() {
       list.currentIndex = -1
       scrollToEdge(false)
     }
     function scrollToEdge(end) {
-      // Qt's positionViewAt… calls ignore a footer-only list (inventory without sensors).
+      // Qt's positionViewAt… calls ignore lists with only a header or footer.
       if (!list.count) list.contentY = list.originY + (end ? Math.max(0, list.contentHeight - list.height) : 0)
       else if (end) list.positionViewAtEnd()
       else list.positionViewAtBeginning()
     }
     function scrollBy(distance) {
-      var start = list.originY - (list.headerItem ? list.headerItem.height : 0)
+      // Read the settled origin at the time of the key, not during a header swap.
+      var start = list.headerItem ? list.headerItem.y : list.originY
       list.contentY = Math.max(start, Math.min(list.contentY + distance, start + list.contentHeight - list.height))
     }
     function stepGroup(direction) {
@@ -243,6 +317,7 @@ Ui.KeyboardPanel {
     }
     function focusGroups() {
       if (!list.activeFocusOnTab) return
+      if (hardwareFocused) hardwareBlock.button.focus = false
       list.forceActiveFocus(Qt.ShortcutFocusReason)
       if (list.currentIndex < 0) pane.stepGroup(1)
     }
@@ -269,15 +344,16 @@ Ui.KeyboardPanel {
         if (tabs.itemAt(next) && pane.toolbarButtons().some(function(button) { return button.activeFocus }))
           tabs.itemAt(next).forceActiveFocus(Qt.ShortcutFocusReason)
       } else {
-        // After the last DRAM group, keep the inventory reachable with arrows.
-        if (list.activeFocus && (pane.stepGroup(dy) || !(root.showMemory || root.showCpuDetails))) return
+        // Keep inline details reachable beyond the first and last live groups.
+        if (list.activeFocus && !pane.hardwareFocused && (pane.stepGroup(dy) || !root.hasDetails)) return
         pane.scrollBy(dy * root.rowHeight)
       }
     }
     onTabRequested: function(direction) {
       var targets = pane.toolbarButtons()
       if (list.activeFocusOnTab) targets.push(list)
-      var index = targets.findIndex(function(target) { return target.activeFocus })
+      if (pane.hardwareBlock) targets.push(pane.hardwareBlock.button)
+      var index = pane.hardwareFocused ? targets.length - 1 : targets.findIndex(function(target) { return target.activeFocus })
       var next = index < 0 ? (direction > 0 ? 0 : targets.length - 1)
                            : (index + direction + targets.length) % targets.length
       targets[next].forceActiveFocus(Qt.TabFocusReason)
@@ -285,7 +361,8 @@ Ui.KeyboardPanel {
     }
     onActivateRequested: {
       var button = pane.toolbarButtons().find(function(item) { return item.activeFocus })
-      if (button) button.clicked()
+      if (pane.hardwareFocused) pane.hardwareBlock.button.clicked()
+      else if (button) button.clicked()
       else if (list.activeFocus && list.currentIndex >= 0) {
         var item = telemetry.get(list.currentIndex)
         if (item && item.isGroup) root.fold(item.groupId)
@@ -298,6 +375,11 @@ Ui.KeyboardPanel {
       else if (text.toLowerCase() === "s") root.toggleSize()
       else if (reset.enabled && text.toLowerCase() === "r") root.resetStats()
       else if (text.toLowerCase() === "g") pane.focusGroups()
+      else if (text.toLowerCase() === "i" && pane.hardwareBlock) {
+        pane.hardwareBlock.folded = false
+        pane.hardwareBlock.button.forceActiveFocus(Qt.ShortcutFocusReason)
+        Qt.callLater(pane.alignHardware)
+      }
     }
 
     ColumnLayout {
@@ -315,7 +397,8 @@ Ui.KeyboardPanel {
           font.bold: true
         }
         Label {
-          text: strings.t(root.showMemory ? "memorySubtitle" : root.showCpuDetails ? "cpuSubtitle" : "subtitle")
+          text: strings.t(root.showMemory ? "memorySubtitle" : root.hasHardware && !telemetry.count ? "hardwareOnly"
+            : root.showCpuDetails ? "cpuSubtitle" : root.hasHardware ? "hardwareSubtitle" : "subtitle")
           Layout.fillWidth: true
           color: root.muted
           font.pixelSize: Commons.Style.font.caption
@@ -362,10 +445,10 @@ Ui.KeyboardPanel {
         }
       }
 
-      // Inventory and its column titles scroll together on CPU and Memory.
+      // Keep sensor headings with the table, not above unrelated inventory fields.
       Loader {
         Layout.fillWidth: true
-        active: !root.showMemory && !root.showCpuDetails
+        active: !root.hasDetails
         visible: active
         sourceComponent: columns
       }
@@ -406,10 +489,12 @@ Ui.KeyboardPanel {
       Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        Layout.preferredHeight: root.showMemory || root.showCpuDetails || telemetry.count > 0
+        // With no delegates the content height is exact, even after swapping a
+        // tall footer for a short header without changing the model's count.
+        Layout.preferredHeight: telemetry.count > 0
           ? telemetry.count * root.rowHeight + (list.headerItem ? list.headerItem.height : 0)
             + (list.footerItem ? list.footerItem.height : 0)
-          : Math.max(root.rowHeight * 2, emptyState.implicitHeight + Commons.Style.space(16))
+          : root.hasDetails ? list.contentHeight : Math.max(root.rowHeight * 2, emptyState.implicitHeight + Commons.Style.space(16))
 
         ListView {
           id: list
@@ -419,14 +504,17 @@ Ui.KeyboardPanel {
           model: telemetry
           reuseItems: true
           keyNavigationEnabled: false
-          header: root.showCpuDetails ? cpuDetails : root.showMemory && telemetry.count ? columns : null
-          footer: root.showMemory ? memoryDetails : null
-          activeFocusOnTab: root.showMemory || root.showCpuDetails || telemetry.count > 0
-          KeyNavigation.tab: tabs.itemAt(0)
+          header: root.showCpuDetails ? cpuDetails : root.hasDetails && telemetry.count ? columns : null
+          footer: root.showMemory || (root.hasHardware && !root.showCpuDetails) ? detailsFooter : null
+          activeFocusOnTab: root.hasDetails || telemetry.count > 0
+          KeyNavigation.tab: pane.hardwareBlock ? pane.hardwareBlock.button : tabs.itemAt(0)
           KeyNavigation.backtab: reset.enabled ? reset : sizeButton
           currentIndex: -1
           boundsBehavior: Flickable.StopAtBounds
-          onActiveFocusChanged: if (activeFocus && currentIndex < 0) pane.stepGroup(1)
+          // The view is a focus scope: its focus changes before the disclosure's.
+          onActiveFocusChanged: if (activeFocus && currentIndex < 0) Qt.callLater(function() {
+            if (list.activeFocus && list.currentIndex < 0 && !pane.hardwareFocused) pane.stepGroup(1)
+          })
           Controls.ScrollBar.vertical: Controls.ScrollBar {
             // Qt docks an attached bar using its implicit width, so set the edge
             // for the custom width. The custom thumb has no auto-hide state.
@@ -465,14 +553,18 @@ Ui.KeyboardPanel {
 
             width: ListView.view ? ListView.view.width : 0
             height: root.rowHeight
-            readonly property bool groupFocused: isGroup && list.activeFocus && index === list.currentIndex
+            readonly property bool groupFocused: isGroup && list.activeFocus && !pane.hardwareFocused && index === list.currentIndex
             readonly property bool profiled: method === "hwinfo_profile"
             readonly property bool packageClock: method === "bus_clock" || method === "ring_clock"
+            // Long capacities and rates leave little room for units in the numeric cells.
+            readonly property bool dataUnit: unit === "MiB" || unit === "MiB/s"
             readonly property string clockCaption: !hasPairedClock ? "" : pairedMHz < 0 ? strings.t("clockUnavailable")
               : strings.t(sharedClock ? (clockMethod === "scaling_clock" ? "clockSharedScaling" : "clockShared")
                 : (clockMethod === "scaling_clock" ? "clockScaling" : "clockMHz")).arg(Commons.I18n.formatNumber(pairedMHz, 0))
             readonly property string methodCaption: sharedClock ? strings.t(method === "scaling_clock" ? "sharedScaling" : "sharedPolicy")
+              : Model.activityCounter(method, unit) ? strings.t("methods.dataCounter")
               : strings.t(root.compact && method === "scaling_clock" ? "scalingShort" : "methods." + method)
+            readonly property string statusCaption: !status ? "" : strings.t("status." + Model.statusKey(status, detail, method, unit))
             readonly property string profileInput: profiled && rawMv >= 0
               ? strings.t("profileInput").arg(Commons.I18n.formatNumber(rawMv / 1000, 3))
                                          .arg(Commons.I18n.formatNumber(profileScale, 0)) : ""
@@ -485,7 +577,7 @@ Ui.KeyboardPanel {
             Accessible.name: isGroup ? title : title + (hasCurrent ? ": " + formatValue(reading, false) : ": —")
             Accessible.description: isGroup ? detail
               : [hasPairedClock ? strings.t("methods." + method) : methodCaption,
-                 status ? strings.t("status." + Model.statusKey(status, detail, method)) : "", profileInput, detail,
+                 statusCaption, profileInput, detail,
                  clockCaption, clockSource].filter(Boolean).join(" · ")
             Accessible.onPressAction: if (isGroup) root.fold(groupId)
 
@@ -521,10 +613,11 @@ Ui.KeyboardPanel {
                     strings.t(entry.status ? "status." + entry.status : (root.compact ? "profileCompact" : "methods.hwinfo_profile")),
                     entry.profileInput
                   ].filter(Boolean).join(" · ") : entry.hasPairedClock ? entry.clockCaption : [
-                    entry.status ? strings.t("status." + (root.compact && entry.status === "sampler_unavailable"
-                      ? "sampler_unavailable_short" : Model.statusKey(entry.status, entry.detail, entry.method)))
+                    entry.dataUnit ? entry.unit : "",
+                    entry.status ? (root.compact && entry.status === "sampler_unavailable"
+                      ? strings.t("status.sampler_unavailable_short") : entry.statusCaption)
                       : entry.method === "bus_clock" && !root.compact ? entry.detail : entry.methodCaption,
-                    root.compact ? entry.unit : entry.packageClock || (entry.status === "sampler_unavailable" && entry.method === "rapl_service")
+                    root.compact ? (entry.dataUnit ? "" : entry.unit) : entry.packageClock || (entry.status === "sampler_unavailable" && entry.method === "rapl_service")
                       ? "" : (entry.method === "firmware" ? "gpu_metrics" : entry.detail)
                   ].filter(Boolean).join(" · ")
                   font.pixelSize: Commons.Style.font.caption
@@ -543,7 +636,7 @@ Ui.KeyboardPanel {
                   required property int index
                   Layout.preferredWidth: root.cellWidth
                   text: (index === 0 ? entry.hasCurrent : entry.hasStats)
-                    ? entry.formatValue([entry.reading, entry.lo, entry.hi, entry.mean][index], root.compact) : "—"
+                    ? entry.formatValue([entry.reading, entry.lo, entry.hi, entry.mean][index], root.compact || entry.dataUnit) : "—"
                   horizontalAlignment: Text.AlignRight
                   color: index === 0 && entry.hasCurrent ? Commons.Color.accent : root.muted
                   font.bold: index === 0 && entry.hasCurrent
@@ -570,7 +663,7 @@ Ui.KeyboardPanel {
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.WordWrap
           color: root.muted
-          visible: !root.showMemory && !root.showCpuDetails && telemetry.count === 0
+          visible: !root.hasDetails && telemetry.count === 0
           text: strings.t(root.failure || (!root.latest ? "waiting" : root.sensorView === "cpu" ? "emptyCpu"
             : root.sensorView === "graphics" ? "emptyGraphics" : root.sensorView === "temperature" ? "emptyTemperature"
             : root.sensorView === "electrical" ? "emptyElectrical" : "empty"))
@@ -580,6 +673,7 @@ Ui.KeyboardPanel {
       Component {
         id: cpuDetails
         ColumnLayout {
+          property alias hardwareBlock: cpuHardware
           x: list.mirrored ? Commons.Style.space(10) : 0
           width: Math.max(0, list.width - Commons.Style.space(10))
           spacing: Commons.Style.space(5)
@@ -652,15 +746,26 @@ Ui.KeyboardPanel {
               }
             }
           }
+          HardwareDetails { id: cpuHardware }
           Loader { active: telemetry.count > 0; Layout.fillWidth: true; sourceComponent: columns }
+        }
+      }
+
+      Component {
+        id: detailsFooter
+        ColumnLayout {
+          property alias hardwareBlock: footerHardware
+          x: list.mirrored ? Commons.Style.space(10) : 0
+          width: Math.max(0, list.width - Commons.Style.space(10))
+          spacing: Commons.Style.space(6)
+          HardwareDetails { id: footerHardware }
+          Loader { active: root.showMemory; visible: active; Layout.fillWidth: true; sourceComponent: memoryDetails }
         }
       }
 
       Component {
         id: memoryDetails
         ColumnLayout {
-          x: list.mirrored ? Commons.Style.space(10) : 0
-          width: Math.max(0, list.width - Commons.Style.space(10))
           Accessible.role: Accessible.Pane
           Accessible.name: strings.t("memory")
           spacing: Commons.Style.space(6)
