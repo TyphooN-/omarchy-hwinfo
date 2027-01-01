@@ -574,21 +574,32 @@ test("device views isolate CPU, graphics and system memory without matching by l
   const sensor = (id, kind, value) => ({ ...board.sensors[0], id, label: id, kind, value });
   const group = (kind, id, ...sensors) => ({ id, label: id, detail: "mock", kind, sensors });
   const dimm = sensor("DIMM", "temperature", 40);
+  const total = { ...sensor("total/gpu", "power", 63), label: "Total GPU Power Draw", method: "sum", source: "GPU × 2" };
   mixed.groups.push(
     group("cpu_power", "package0", sensor("package power", "power", 47.3)),
     group("cpu", "coretemp", sensor("CPU temp", "temperature", 56)),
     group("memory", "memory:dram", sensor("DRAM", "voltage", 1.35), dimm),
+    { ...group("gpu_summary", "graphics:power", total), label: "Graphics Summary" },
     group("gpu", "card0", sensor("Memory", "temperature", 67), sensor("fan", "fan", 975)),
-    group("gpu", "card1", sensor("Memory", "clock", 875), sensor("Total GPU Power Draw", "power", 63)));
+    group("gpu", "card1", sensor("Memory", "clock", 875)));
   assert.ok(model.snapshot(JSON.stringify(mixed)));
   const before = model.sampleStats(mixed, empty, 1);
   dimm.value = 44;
+  total.value = 65;
   const stats = model.sampleStats(mixed, before, 2);
   const rows = (view, folds = empty) => plain(model.table(mixed, stats, folds, view, false));
   const titles = (view, folds) => rows(view, folds).map(row => row.title);
   assert.deepEqual(titles("cpu"), ["package0", "package power", "coretemp", "CPU temp"]);
-  assert.deepEqual(titles("graphics"), ["card0", "Memory", "fan", "card1", "Memory", "Total GPU Power Draw"]);
-  assert.deepEqual(titles("graphics", { card0: true }), ["card0", "card1", "Memory", "Total GPU Power Draw"]);
+  const summary = ["Graphics Summary", "Total GPU Power Draw"];
+  assert.deepEqual(titles("graphics"), [...summary, "card0", "Memory", "fan", "card1", "Memory"]);
+  assert.deepEqual(titles("graphics", { card0: true, card1: true }), [...summary, "card0", "card1"]);
+  assert.deepEqual(titles("graphics", { "graphics:power": true }),
+    ["Graphics Summary", "card0", "Memory", "fan", "card1", "Memory"]);
+  const draw = rows("graphics")[1];
+  assert.deepEqual([draw.reading, draw.lo, draw.hi, draw.mean], [65, 63, 65, 64]);
+  for (const view of ["all", "electrical"])
+    assert.deepEqual(rows(view).filter(r => r.method === "sum"), [draw]);
+  assert.ok(!titles("temperature").includes("Graphics Summary"));
   assert.deepEqual(titles("memory"), ["memory:dram", "DRAM", "DIMM"]);
   assert.deepEqual(titles("memory", { "memory:dram": true }), ["memory:dram"]);
   assert.deepEqual(rows("memory")[2], rows("all").find(r => r.title === "DIMM"));

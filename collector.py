@@ -52,7 +52,8 @@ KINDS = {
 ORDER = {key: i for i, key in enumerate(("power", "voltage", "current", "vid", "limit",
                                           "temperature", "cpu_clock", "fan", "clock", "percent", "availability",
                                           "mib", "mib_per_sec"))}
-GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu", "board", "supply", "storage", "other", "bmc"))}
+GROUP_ORDER = {key: i for i, key in enumerate(("system", "cpu_power", "cpu", "memory", "gpu_summary", "gpu",
+                                              "board", "supply", "storage", "other", "bmc"))}
 CPU_DRIVERS = {"coretemp", "k8temp", "k10temp", "zenpower", "zenpower3", "amd_energy", "fam15h_power",
                "sbrmi", "sbtsi", "sbtsi_temp", "amd_hsmp", "via_cputemp", "intel_peci", "peci_cputemp",
                "peci_cpu", "power_meter_cpu"}
@@ -1984,7 +1985,7 @@ def add_power_totals(power, hardware):
         rank = (value is None or value < 0, row["method"] != "reading",
                 group["id"].startswith("powercap:intel-rapl-"), group["id"])
         if key not in target or rank < target[key][0]:
-            target[key] = (rank, group, row)
+            target[key] = (rank, row)
 
     for group in hardware:
         if group["kind"] != "gpu":
@@ -2007,7 +2008,7 @@ def add_power_totals(power, hardware):
     def total(devices):
         watts = 0.0
         for key in sorted(devices):
-            rank, _, row = devices[key]
+            rank, row = devices[key]
             if rank[0]:
                 return None, row["status"] or "unavailable"
             watts += row["value"]
@@ -2015,12 +2016,13 @@ def add_power_totals(power, hardware):
 
     if gpus:
         gpu, status = total(gpus)
-        owner = gpus[min(gpus)][1]
-        owner["sensors"].append(sample("total/gpu", "Total GPU Power Draw", "power", gpu,
-                                       "sum", f"GPU × {len(gpus)}", status))
+        source = f"GPU × {len(gpus)}"
+        summary = make_group("graphics:power", "gpu_summary", "Graphics Summary", source)
+        summary["sensors"].append(sample("total/gpu", "Total GPU Power Draw", "power", gpu, "sum", source, status))
+        power.append(summary)
     if platform and not platform["psys"][0][0]:
         # PSys is a platform measurement, never another term in the component sum.
-        row = platform["psys"][2]
+        row = platform["psys"][1]
         row.update(label="Total System Power Draw", source="Platform (PSys) · " + row["source"])
     elif gpus and packages and not any(
             g["kind"] == "system" and any(r["kind"] == "power" and r["value"] is not None and r["value"] >= 0

@@ -528,7 +528,7 @@ function hardwareForView(sections, view) {
 // Device tabs use the collector's identity, not labels like "Memory clock" on a GPU.
 function matchesDevice(group, view) {
   if (view === "cpu") return group.kind === "cpu" || group.kind === "cpu_power"
-  if (view === "graphics") return group.kind === "gpu"
+  if (view === "graphics") return group.kind === "gpu_summary" || group.kind === "gpu"
   if (view === "memory") return group.kind === "memory"
   return true
 }

@@ -198,9 +198,10 @@ class Vendors(unittest.TestCase):
         c.nvidia_power_query = lambda: "0001:42:00.0, 40, 30\n0000:42:00.0, 12.25, 10.5\n"
 
         def draw():
-            one, two = c.snapshot()["groups"]
+            summary, one, two = c.snapshot()["groups"]
+            self.assertEqual(summary["kind"], "gpu_summary")
             self.assertEqual(next(r["value"] for r in two["sensors"] if r["label"] == "GPU power"), 0)
-            return {r["label"]: r for r in one["sensors"]}
+            return {r["label"]: r for r in summary["sensors"] + one["sensors"]}
 
         rows = draw()
         self.assertEqual(rows["GPU power"]["source"], "nvidia-smi/power.draw.instant")
@@ -242,11 +243,12 @@ class Vendors(unittest.TestCase):
         csv = ("00000001:0A:00.0, NVIDIA RTX A, 60.25, 200, 61, 93, 12, 1600, 8600, 45, 100, 400\n"
                "00000000:0A:00.0, NVIDIA RTX A, 50, N/A, 57, 0, [Not Supported], 200, 240, N/A, 5, 0\n")
         g = self.read(lambda: csv)
-        self.assertEqual(len(g), 2)
-        one, two = g.values()
+        summary, one, two = g.values()
+        self.assertEqual(summary["id"], "graphics:power")
+        self.assertEqual([r["value"] for r in summary["sensors"]], [72.75])
         self.assertEqual(one["label"], "NVIDIA RTX A")
         self.assertEqual([r["value"] for r in one["sensors"] if r["kind"] == "temperature"], [49])
-        self.assertEqual(sorted(r["value"] for r in one["sensors"] if r["kind"] == "power"), [12.5, 72.75])
+        self.assertEqual([r["value"] for r in one["sensors"] if r["kind"] == "power"], [12.5])
         rows = {r["label"]: r for r in two["sensors"]}
         self.assertEqual((rows["GPU power limit"]["kind"], rows["GPU power limit"]["value"]), ("limit", 200))
         self.assertEqual((rows["GPU fan speed"]["kind"], rows["GPU fan speed"]["value"]), ("percent", 45))
@@ -257,14 +259,14 @@ class Vendors(unittest.TestCase):
         self.assertEqual(rows["Memory clock"]["value"], 8600)
         self.assertEqual(rows["GPU power"]["source"], "nvidia-smi/power.draw")
         partial = self.read(lambda: csv.replace("60.25", "N/A"))
-        total, = [r for r in partial[one["id"]]["sensors"] if r["method"] == "sum"]
+        total, = [r for r in partial[summary["id"]]["sensors"] if r["method"] == "sum"]
         self.assertIsNone(total["value"])
 
     def test_smi_only_malformed_conflicting_and_sleeping(self):
         line = "0000:01:00.0, NVIDIA A, 0, N/A, 40, 101, NaN, -1, 0, N/A, 500, 20\n"
-        gpu, = self.read(lambda: line).values()
-        self.assertEqual({r["label"]: r["value"] for r in gpu["sensors"]},
-                         {"GPU power": 0, "GPU temperature": 40, "Total GPU Power Draw": 0})
+        summary, gpu = self.read(lambda: line).values()
+        self.assertEqual({r["label"]: r["value"] for r in summary["sensors"]}, {"Total GPU Power Draw": 0})
+        self.assertEqual({r["label"]: r["value"] for r in gpu["sensors"]}, {"GPU power": 0, "GPU temperature": 40})
         for bad in (line * 2, line.replace("0000:", "01000000:"), "0000:01:00.0, bad"):
             self.assertFalse(self.read(lambda: bad))
         self.pci("0000:01:00.0", "0x8086")
@@ -294,15 +296,16 @@ class Vendors(unittest.TestCase):
         self.assertTrue(all(r["status"] == "warming" for g in c.snapshot()["groups"] for r in g["sensors"]))
         now = next(clock)
         (gpu / "energy1_input").write_text("14700000")
-        cpu, card = c.snapshot()["groups"]
+        cpu, summary, card = c.snapshot()["groups"]
         self.assertEqual(cpu["sensors"][0]["value"], 0)
-        self.assertEqual([(r["method"], r["value"]) for r in card["sensors"]], [("counter", 13.7), ("sum", 13.7)])
+        self.assertEqual([(r["method"], r["value"]) for r in card["sensors"]], [("counter", 13.7)])
+        self.assertEqual([(r["method"], r["value"]) for r in summary["sensors"]], [("sum", 13.7)])
         now = next(clock)
         (gpu / "energy1_input").write_text("30000")
-        self.assertTrue(all(r["value"] is None for r in c.snapshot()["groups"][1]["sensors"]))
+        self.assertEqual([r["value"] for g in c.snapshot()["groups"][1:] for r in g["sensors"]], [None, None])
         now = next(clock)
         (gpu / "power1_average").write_text("1000000")
-        self.assertEqual([r["value"] for r in c.snapshot()["groups"][1]["sensors"]], [1, 1])
+        self.assertEqual([r["value"] for g in c.snapshot()["groups"][1:] for r in g["sensors"]], [1, 1])
 
     def test_named_devices_and_thermal_zones(self):
         for chip in ("k8temp", "k10temp", "zenpower", "sbtsi", "coretemp", "via-cputemp", "cpu-thermal"):

@@ -65,12 +65,13 @@ class SysfsTest(unittest.TestCase):
                         fan1_input=0, freq1_input=875_000_000)
         self.link("class/hwmon/hwmon8", chip)
         self.link("class/hwmon/hwmon9", chip)  # redundant class alias
-        group, = self.snapshot()["groups"]
+        summary, group = self.snapshot()["groups"]
+        total, = summary["sensors"]
+        self.assertEqual((total["id"], total["kind"], total["value"], total["method"]), ("total/gpu", "power", 29.5, "sum"))
         self.assertEqual((group["kind"], group["id"]), ("gpu", "gpu:0000:03:00.0"))
         sensors = {item["id"]: (item["kind"], item["value"], item["method"]) for item in group["sensors"]}
         self.assertEqual(sensors, {
             "power1_input": ("power", 29.5, "reading"),
-            "total/gpu": ("power", 29.5, "sum"),
             "power1_cap": ("limit", 250.0, "limit"),
             "in0_input": ("voltage", 0.824, "reading"),
             "curr1_input": ("current", 4.2, "reading"),
@@ -78,6 +79,20 @@ class SysfsTest(unittest.TestCase):
             "fan1_input": ("fan", 0, "reading"),
             "freq1_input": ("clock", 875, "reading"),
         })
+
+    def test_graphics_summary_precedes_cards_and_owns_only_the_total(self):
+        for index, watts in enumerate((0, 12_500_000)):
+            chip = self.put(f"devices/0000:0{index}:00.0/hwmon/hwmon{index}", name="amdgpu", power1_input=watts)
+            self.link(f"class/hwmon/hwmon{index}", chip)
+        groups = self.snapshot()["groups"]
+        self.assertEqual([g["kind"] for g in groups], ["gpu_summary", "gpu", "gpu"])
+        summary, one, two = groups
+        self.assertEqual((summary["id"], summary["label"]), ("graphics:power", "Graphics Summary"))
+        total, = summary["sensors"]
+        self.assertEqual((total["id"], total["method"], total["source"], total["value"]),
+                         ("total/gpu", "sum", "GPU × 2", 12.5))
+        self.assertEqual([(s["id"], s["value"]) for g in (one, two) for s in g["sensors"]],
+                         [("power1_input", 0), ("power1_input", 12.5)])
 
     def test_power_totals_select_one_package_and_one_sensor_per_gpu(self):
         self.cpu_topology(0)
@@ -127,7 +142,7 @@ class SysfsTest(unittest.TestCase):
         self.assertEqual(readings["DRAM domain power"], ("memory", 3))
         self.assertEqual(readings["DRAM domain constraint_0 limit"], ("memory", 6))
         self.assertEqual(readings["Integrated GPU domain power"], ("gpu", 4))
-        self.assertEqual(readings["Total GPU Power Draw"], ("gpu", 30))
+        self.assertEqual(readings["Total GPU Power Draw"], ("gpu_summary", 30))
         self.assertEqual(readings["Total System Power Draw"], ("system", 70))
         self.put("class/powercap/intel-rapl:1", name="psys", power_uw=90_000_000)
         self.assertEqual(by_device()["Total System Power Draw"], ("system", 90))
@@ -515,7 +530,8 @@ class SysfsTest(unittest.TestCase):
         for index, slot in enumerate(("0000:03:00.0", "0001:03:00.0"), 1):
             chip = self.put(f"devices/{slot}/hwmon/hwmon{index}", name="amdgpu", power1_average=index)
             self.link(f"class/hwmon/hwmon{index}", chip)
-        groups = self.snapshot()["groups"]
+        summary, *groups = self.snapshot()["groups"]
+        self.assertEqual(summary["kind"], "gpu_summary")
         self.assertEqual({group["id"] for group in groups}, {"gpu:0000:03:00.0", "gpu:0001:03:00.0"})
         self.assertEqual({group["sensors"][0]["id"] for group in groups}, {"power1_average"})
 
@@ -527,21 +543,24 @@ class SysfsTest(unittest.TestCase):
         hwmon = self.put("devices/0000:07:00.0/hwmon/hwmon8", name="amdgpu", in0_input=872,
                          power1_average=7_200_000)
         self.link("class/hwmon/hwmon8", hwmon)
-        group, = self.snapshot()["groups"]
-        vid = [(r["label"], r["value"], r["method"]) for r in group["sensors"] if r["kind"] == "vid"]
+        def vids():
+            _, card = self.snapshot()["groups"]
+            return [(r["label"], r["value"], r["method"]) for r in card["sensors"] if r["kind"] == "vid"]
+
+        vid = vids()
         self.assertEqual(vid, [("GPU memory VID", 1.25, "firmware"), ("GPU SoC VID", 0.825, "firmware")])
         struct.pack_into("<HHH", metrics, 104, 65535, 0, 1250)
         (gpu / "gpu_metrics").write_bytes(metrics)
-        self.assertEqual([r["value"] for r in self.snapshot()["groups"][0]["sensors"] if r["kind"] == "vid"], [1.25])
+        self.assertEqual(vids(), [("GPU memory VID", 1.25, "firmware")])
         (gpu / "gpu_metrics").write_bytes(metrics[:-1])
-        self.assertFalse(any(r["kind"] == "vid" for r in self.snapshot()["groups"][0]["sensors"]))
+        self.assertEqual(vids(), [])
 
     def test_suspended_gpu_keeps_channels_but_does_not_read_live_values(self):
         self.put("devices/0000:07:00.0/power", runtime_status="suspended")
         hwmon = self.put("devices/0000:07:00.0/hwmon/hwmon8", name="amdgpu", in0_input=872,
                          power1_average=7_200_000, power1_cap=120_000_000)
         self.link("class/hwmon/hwmon8", hwmon)
-        self.assertEqual([(r["value"], r["status"]) for r in self.snapshot()["groups"][0]["sensors"]],
+        self.assertEqual([(r["value"], r["status"]) for g in self.snapshot()["groups"] for r in g["sensors"]],
                          [(None, "sleeping")] * 4)
 
     def test_empty_machine_returns_a_complete_empty_snapshot(self):
