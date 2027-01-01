@@ -16,3 +16,6 @@ DDR4	Micron	8192	Rev. E	MT40A1G8SA-075:E	-	-	-	-	Often reaches high clocks; tRCD
 DDR4	Micron	16384	Rev. B	MT40A2G8VA-062E:B	-	-	-	-	High-density DDR4 with good frequency potential. Not Samsung B-die.
 DDR5	SK hynix	16384	M-die	H5CG48MEBDX014,H5CG48MEBDX014N	-	HMCG78MEBUA081N,HMCG78MEBUA084N	HMCG88MEBUA084N	-	Known for tight DDR5 subtimings. Distinct from 24 Gbit M-die.
 DDR5	SK hynix	16384	A-die	H5CG48AGBDX018,H5CG48AGBDX018N	-	HMCG78AGBUA081N	-	-	Known for high DDR5 clocks on compatible boards and controllers.
+DDR5	SK hynix	24576	M-die	H5CGD8MGBDX021,H5CGD8MGBDX021N	-	-	-	-	24 Gbit DDR5 used in high-frequency kits. Do not copy 16 Gbit M-die refresh timings.
+DDR5	Micron	16384	Rev. A	D8BNJ,MT60B2G8HB-48B:A	-	-	-	-	Early 16 Gbit DDR5. D8BNJ is the package marking, not a speed guarantee.
+DDR5	Samsung	16384	B-die	K4RAH086VB-BCQK	-	M323R2GA3BB0-CQKOD	-	-	16 Gbit DDR5. The tight timings associated with Samsung DDR4 B-die do not carry over.

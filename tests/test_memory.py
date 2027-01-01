@@ -644,6 +644,18 @@ class MemoryInventoryTest(unittest.TestCase):
         self.assertEqual([s["dram"]["stepping"] for s in rows], ["", "0x02", "0x02"])
         self.assertEqual([s["dram"]["densityMbit"] for s in rows], [4096, 16384, None])
 
+    def test_ddr5_samsung_requires_matching_chip_and_density(self):
+        d = spd_ddr5()
+        d[4], d[6], d[235] = 4, 32, 0x22
+        d[521:551] = b"M323R2GA3BB0-CQKOD".ljust(30)
+        d[552:555] = bytes((128, 206, 255))
+        for i, (density, maker) in enumerate(((4, 206), (5, 206), (4, 173))):
+            d[4], d[553] = density, maker
+            crc(d, 0, 510, 510)
+            self.add_spd(f"3-005{i}", d, "spd5118")
+        self.assertEqual([(s["dram"]["die"], s["dram"]["confidence"]) for s in self.memory()["spd"]],
+                         [("B-die", "high"), ("", "unknown"), ("", "unknown")])
+
     def test_dram_xmp_at_3466_is_only_a_candidate(self):
         d = spd_ddr4()
         d[4], d[12], d[13] = 0x85, 1, 3
@@ -724,6 +736,8 @@ class MemoryInventoryTest(unittest.TestCase):
         for code, die, confidence in [('04213X8810B', 'B-die', 'high'), ('8810C', 'C-die', 'high'),
                                       ('8821C', 'CJR', 'high'), ('W942508BH-5', 'BH-5', 'confirmed'),
                                       ('d9gmh', 'D9GMH', 'confirmed'), ('H5CG48AGBDX018N', 'A-die', 'confirmed'),
+                                      ('H5CGD8MGBDX021', 'M-die', 'confirmed'), ('D8BNJ', 'Rev. A', 'confirmed'),
+                                      ('K4RAH086VB-BCQK', 'B-die', 'confirmed'), ('H5CGD8MGBD', '', 'unknown'),
                                       ('04213XD9GMH', '', 'unknown'), ('not8810B', '', 'unknown'),
                                       ('B', '', 'unknown')]:
             run = subprocess.run([sys.executable, '-IB', str(ROOT / 'collector.py'), '--dram-ic', code],

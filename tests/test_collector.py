@@ -417,6 +417,24 @@ class SysfsTest(unittest.TestCase):
         self.put("class/hwmon/hwmon0", temp1_label="Package id 0")
         self.assertFalse(any("coreTempId" in r for g in self.snapshot()["groups"] for r in g["sensors"]))
 
+    def test_corsair_psu_rails_and_total_are_not_platform_or_wall_power(self):
+        self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=46_000_000)
+        self.put("class/hwmon/hwmon0", name="amdgpu", power1_input=15_000_000)
+        psu = "class/hwmon/hwmon1"
+        self.put(psu, name="corsairpsu", power1_input=100_500_000, power1_label="power total",
+                 power2_input=85_000_000, power2_label="power +12v", power3_input=0, power4_input=0,
+                 power4_fault=1, in0_input=230000, in0_label="v_in", curr2_input=7100)
+        groups = self.snapshot()["groups"]
+        supply, = [g for g in groups if g["kind"] == "supply"]
+        self.assertEqual(supply["label"], "Corsair PSU")
+        self.assertEqual({r["label"]: r["value"] for r in supply["sensors"]}, {
+            "PSU total power": 100.5, "+12 V power": 85, "+5 V power": 0, "+3.3 V power": None,
+            "AC input voltage": 230, "+12 V current": 7.1})
+        self.assertEqual([r["value"] for g in groups for r in g["sensors"] if r["id"] == "total/system"], [61])
+        self.put(psu + "/power", runtime_status="suspended")
+        self.assertFalse(any(r["value"] is not None for g in self.snapshot()["groups"]
+                             if g["kind"] == "supply" for r in g["sensors"]))
+
     def test_acpi_meter_is_not_a_component_or_an_estimate(self):
         self.put("class/powercap/intel-rapl:0", name="package-0", power_uw=46_000_000)
         self.put("class/hwmon/hwmon0", name="amdgpu", power1_input=15_000_000)

@@ -117,6 +117,14 @@ MS7883_VOLTAGES = {
 }
 MS7883_CPU_INPUTS = {"in0_input", "in5_input", "in6_input", "in10_input", "in11_input"}
 MS7883_DRAM_INPUTS = {"in12_input", "in13_input"}
+# Linux corsairpsu exports the total separately from its three DC rails.
+CORSAIR_LABELS = {
+    "in0": "AC input voltage", "curr1": "AC input current", "power1": "PSU total power",
+    "temp1": "PSU VRM temperature", "temp2": "PSU case temperature", "fan1": "PSU fan",
+    "in1": "+12 V voltage", "curr2": "+12 V current", "power2": "+12 V power",
+    "in2": "+5 V voltage", "curr3": "+5 V current", "power3": "+5 V power",
+    "in3": "+3.3 V voltage", "curr4": "+3.3 V current", "power4": "+3.3 V power",
+}
 AMD_LABELS = {"in0": "GPU core voltage (VDDGFX)", "in1": "Northbridge voltage (VDDNB)",
               "temp1": "GPU edge temperature", "temp2": "GPU hotspot temperature",
               "temp3": "GPU memory temperature", "freq1": "Graphics clock", "freq2": "Memory clock",
@@ -2415,14 +2423,16 @@ def _hw_awake(read, device, *, cached=False):
     return True
 
 
-def _hw_pci_devices(root, read, paths):
-    slot = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
-    slots = {p.name: p for p in paths("bus/pci/devices") if slot.fullmatch(p.name)}
+_HW_SLOT = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+
+
+def _hw_pci_devices(root, read, paths, pci):
+    slots = {p.name: p for p in pci}
     cards = {}
     for card in paths("class/drm"):
         if re.fullmatch(r"card[0-9]{1,5}", card.name):
             dev = resolved_under(card / "device", root)
-            if dev and slot.fullmatch(dev.name):
+            if dev and _HW_SLOT.fullmatch(dev.name):
                 slots.setdefault(dev.name, dev)
                 cards[dev.name] = card
     controllers = {"0100": "SCSI controller", "0101": "IDE controller", "0104": "RAID controller",
@@ -2752,6 +2762,86 @@ def _hw_batteries(read, paths):
         yield "battery", f"Battery {index}", fields
 
 
+def _hw_throttle(read, paths):
+    # Package and core notifications can be repeated on sibling CPUs. Report
+    # the highest observation per attribute, not a sum or a current state.
+    metrics = [(scope.lower() + "_" + file, scope + " " + label, unit)
+               for scope in ("Core", "Package")
+               for file, label, unit in (("throttle_count", "thermal events", ""),
+                                         ("throttle_total_time_ms", "thermal time", " ms"),
+                                         ("throttle_max_time_ms", "longest event", " ms"),
+                                         ("power_limit_count", "power limit events", ""))]
+    peaks = {}
+    for cpu in paths("devices/system/cpu"):
+        if not re.fullmatch(r"cpu[0-9]{1,6}", cpu.name):
+            continue
+        index = int(cpu.name[3:])
+        for file, _, _ in metrics:
+            n = _hw_number(read(cpu / "thermal_throttle", file), 0, (1 << 64) - 1)
+            if n is not None and (file not in peaks or (n, -index) > peaks[file]):
+                peaks[file] = n, -index
+    return {label: f"{peaks[file][0]}{unit} (CPU {-peaks[file][1]})"
+            for file, label, unit in metrics if file in peaks}
+
+
+def _hw_edac(read, paths):
+    base = "devices/system/edac/mc"
+    for mc in paths(base):
+        if not re.fullmatch(r"mc[0-9]{1,4}", mc.name):
+            continue
+        title = f"EDAC memory errors {mc.name}"
+        fields = {}
+        for key, file in (("Corrected", "ce_count"), ("Uncorrected", "ue_count")):
+            if (n := _hw_number(read(mc, file), 0, (1 << 64) - 1)) is not None:
+                fields[key] = str(n)
+        elapsed = _hw_number(read(mc, "seconds_since_reset"), 0, (1 << 64) - 1)
+        if elapsed is not None:
+            fields["Time since reset"] = f"{elapsed} s"
+        for slot in paths(f"{base}/{mc.name}"):
+            match = re.fullmatch(r"(dimm|rank)([0-9]{1,6})", slot.name)
+            if not match:
+                continue
+            key = ("DIMM " if match[1] == "dimm" else "Rank ") + match[2]
+            counts = {}
+            for name, file in (("corrected", "dimm_ce_count"), ("uncorrected", "dimm_ue_count")):
+                if (n := _hw_number(read(slot, file), 0, (1 << 64) - 1)) is not None:
+                    counts[f"{key} {name}"] = str(n)
+            if not counts:
+                continue
+            # Keep the slot together across the 24-field section boundary.
+            label = read(slot, "dimm_label")
+            if len(fields) + len(counts) + bool(label) > 24:
+                yield "memory", title, fields
+                title, fields = f"EDAC memory errors {mc.name} (continued)", {}
+            if label:
+                fields[key] = label
+            fields.update(counts)
+        if fields.keys() - {"Time since reset"}:
+            yield "memory", title, fields
+
+
+def _hw_aer(read, devices):
+    # An error message can set multiple bits. Only TOTAL_ERR_* counts messages.
+    severities = (("Correctable", "correctable", "cor"), ("Non-fatal", "nonfatal", "nonfatal"),
+                  ("Fatal", "fatal", "fatal"))
+    for dev in devices:
+        if not _hw_awake(read, dev, cached=True):
+            continue
+        fields = {}
+        for label, file, code in severities:
+            key = "TOTAL_ERR_" + code.upper()
+            totals = [words for line in read(dev, "aer_dev_" + file).splitlines()
+                      if (words := line.split()) and words[0] == key]
+            if len(totals) == 1 and len(totals[0]) == 2:
+                if n := _hw_number(totals[0][1], 1, (1 << 64) - 1):
+                    fields[label] = str(n)
+        for label, _, code in severities:
+            if n := _hw_number(read(dev, "aer_rootport_total_err_" + code), 1, (1 << 64) - 1):
+                fields["Root port " + label.lower()] = str(n)
+        if fields:
+            yield "pci", f"PCIe AER errors {dev.name}", fields
+
+
 def hardware_inventory(sysfs, products):
     if Path(sysfs).is_symlink():
         return [], False
@@ -2804,7 +2894,10 @@ def hardware_inventory(sysfs, products):
         yield "system", "System and chassis", _hw_system(root, read)
         yield from _hw_cpu(root, read, paths)
         yield "board", "Motherboard and firmware", _hw_board(root, read)
-        devices = list(_hw_pci_devices(root, read, paths))
+        yield "cpu", "CPU throttle history (max per counter)", _hw_throttle(read, paths)
+        yield from _hw_edac(read, paths)
+        pci = [p for p in paths("bus/pci/devices") if _HW_SLOT.fullmatch(p.name)]
+        devices = list(_hw_pci_devices(root, read, paths, pci))
         yield from _hw_pci(root, read, devices, "gpu", products)
         yield from _hw_compute(read, paths, devices)
         yield from _hw_displays(root, read, paths)
@@ -2814,6 +2907,7 @@ def hardware_inventory(sysfs, products):
         yield from _hw_audio(root, read, paths)
         yield from _hw_usb(read, paths)
         yield from _hw_batteries(read, paths)
+        yield from _hw_aer(read, pci)
         yield from _hw_pci(root, read, devices, "pci")
 
     for kind, title, fields in items():
@@ -3139,6 +3233,8 @@ class Collector:
         if driver in GPU_DRIVERS or driver.startswith(("xe_gt", "i915_gt")) or (slot and display_class(read_text(device / "class"))):
             name = self.amd_names.get((read_text(device / "device"), read_text(device / "revision"))) if chip == "amdgpu" else ""
             return make_group(f"gpu:{slot}" if slot else key, "gpu", name or chip, tag)
+        if chip == "corsairpsu":
+            return make_group(key, "supply", "Corsair PSU", tag)
         if driver in CPU_DRIVERS or CPU_THERMAL.fullmatch(driver):
             return make_group(key, "cpu", self.cpu or chip, tag)
         if driver in ("mpt2sas", "mpt3sas", "mpi3mr"):
@@ -3153,6 +3249,8 @@ class Collector:
         label = kernel_label
         if chip == "amdgpu":
             label = AMD_LABELS.get(stem, label)
+        elif chip == "corsairpsu":
+            label = CORSAIR_LABELS.get(stem, label)
         if not label and chip in NCT_KNOWN:
             label = NCT_FIXED.get(stem, "")
         kind, divisor = KINDS[feature]
@@ -3238,7 +3336,7 @@ class Collector:
             group = self.hwmon_group(chip, device)
             profiled = (ms7883 and name == "nct6792" and path != device and group["kind"] == "board"
                         and resolved_under(device / "driver", self.sysfs) == self.sysfs / "bus/platform/drivers/nct6775")
-            sleeping = group["kind"] == "gpu" and sleeping_gpu(device)
+            sleeping = (group["kind"] == "gpu" or chip == "corsairpsu") and sleeping_gpu(device)
 
             files = {item.name: item for item in entries(path)}
 
@@ -3275,7 +3373,7 @@ class Collector:
             pmbus, memory_rows, cpu_rows = [], [], []
             for (feature, stem), modes in candidates.items():
                 variants = [mode for mode in ("input", "average") if mode in modes]
-                kernel_label = read_text(path / (stem + "_label"))
+                kernel_label = "" if sleeping and chip == "corsairpsu" else read_text(path / (stem + "_label"))
                 profile = MS7883_VOLTAGES.get(stem) if profiled and not kernel_label else None
                 row, label = self.hwmon_sample(files, chip, feature, stem, variants, kernel_label, read, profile)
                 dimm_temp = chip in DIMM_TEMP_DRIVERS and feature == "temp"

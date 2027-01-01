@@ -72,7 +72,7 @@ Usual Linux tools (`dmidecode`, `inxi`, `lshw`, `fastfetch`, `Mission Center`) r
   - **DDR2:** Micron D9GMH, D9GKX
   - **DDR3:** Elpida Hyper, Samsung HYK0, SK hynix MFR
   - **DDR4:** Samsung B-die, Samsung C-die, SK hynix CJR, SK hynix DJR, Micron Rev. E, Micron Rev. B
-  - **DDR5:** SK hynix 16 Gbit M-die, SK hynix 16 Gbit A-die
+  - **DDR5:** SK hynix 16 Gbit M-die and A-die, SK hynix 24 Gbit M-die, Micron 16 Gbit Rev. A and Samsung 16 Gbit B-die. See [exact markings and evidence](docs/dram-ics.md#ddr5-markings).
 - Supports exact IC markings and G.Skill `042` sticker suffixes (`8810B`, `8810C`, `8821C`, `8821D`), reporting explicit confidence tiers (**Confirmed**, **High**, **Probable**, **Unknown**) alongside historical overclocking notes — never guessing a die from a retail kit name or primary timing string alone.
 
 ### 3. Real BCLK, Uncore/Ring Clock & Accurate Per-Socket Topology
@@ -99,7 +99,7 @@ Usual Linux tools (`dmidecode`, `inxi`, `lshw`, `fastfetch`, `Mission Center`) r
 
 ## Power Draw Architecture: Desktop, Multi-GPU & Servers
 
-Power measurement is where most monitoring utilities either break on modern Linux or silently mislead users by mixing incompatible scopes. Our stack treats power as four distinct, non-overlapping layers:
+These readings cover different parts of the system. Several can include the same load, so the monitors keep them separate:
 
 | Power Layer | Telemetry Sources | Scope & Precision | Included in Local System Total? |
 | --- | --- | --- | --- |
@@ -107,6 +107,7 @@ Power measurement is where most monitoring utilities either break on modern Linu
 | **2. GPU Power** | `amdgpu`/`nouveau` `power1_input` / `power1_average` / `energy1_input` delta; NVIDIA `power.draw` / `power.draw.instant` / `power.draw.average` | Board/TBP/PPT per PCI BDF; `Total GPU Power Draw` sums one primary channel per card (unavailable if any card drops out) | Yes, in fallback `~` CPU + GPU estimate only |
 | **3. Board VRM & Platform Meters** | Onboard PMBus VRMs (`pin`/`pout` or same-page `V × A`); RAPL platform **`psys`**; server **ACPI Power Meter** (`acpi_power_meter` / `power_meter`) | `psys` = SoC/platform meter; ACPI meter = firmware-defined chassis/node meter (common on rack servers); PMBus = individual VRM rail | **`psys`** becomes `Total System Power Draw`; **ACPI meter** stays under `System` with explicit scope; **PMBus** never added |
 | **4. Server Out-of-Band (BMC / PSU)** | Opt-in `hwinfo-bmc`: **Local IPMI** (`ipmitool -I open`), **Remote IPMI 2.0** (LAN+ cipher 17), **Dell iDRAC Redfish** (`Thermal` & `Power`), **Supermicro Redfish** (Chassis `Sensors`) | PSU AC input watts, PSU DC output watts, AC line voltage, redundant PSU rails, chassis fans/thermals | **Never** mixed into local RAPL/GPU totals — shown in dedicated `BMC · <alias>` group |
+| **5. Digital PSU** | [Linux `corsairpsu` hwmon](https://docs.kernel.org/hwmon/corsair-psu.html) on supported HXi/RMi units | Live PSU total, AC input voltage/current, +12 V, +5 V and +3.3 V rail volts, amps and watts, temperatures and fan speed where exposed | **No.** The PSU total is not a wall measurement. Neither it nor the rails enter the CPU + GPU estimate. |
 
 ### How Desktop & Server Power Works Out of the Box
 
@@ -126,7 +127,11 @@ Power measurement is where most monitoring utilities either break on modern Linu
 
 ### Supported Today
 
-- Six-view live telemetry (`Electrical`, `Temperature`, `All sensors`, `Memory`, `CPU`, `Graphics`) + shared Min / Max / Avg session statistics + collapsible Hardware Inventory (`I`).
+- Six live views (`Electrical`, `Temperature`, `All sensors`, `Memory`, `CPU`, `Graphics`) with session statistics. Open inventory with **All sensors → I** in Omarchy or **H** in either terminal monitor. For a new snapshot run `rusty-hwinfo --hardware --once` or `bloody-hwinfo --hardware --once`.
+- **Stability counters** are read once per collector session. Reopen the monitor after a workload to compare. Missing counters do not mean zero errors.
+  - **Memory:** Linux EDAC corrected and uncorrected counts by controller, DIMM or rank, plus time since reset when available. Compare the controller and slot counts separately; do not add them.
+  - **PCIe:** Nonzero Advanced Error Reporting (AER) totals by PCI address and severity. One message can set several error bits. Root-port totals can include downstream traffic and are shown separately.
+  - **CPU:** [Thermal events and durations](https://docs.kernel.org/admin-guide/thermal/intel_thermal_throttle.html) and power-limit events when Linux exports them. Each field shows the largest counter and the logical CPU that reported it. Summing across siblings can count one event repeatedly.
 - Active memory controller timings: native DDR1 (AMD K8, Intel 845), DDR3 (Xeon E5 v1/v2), DDR4 (Xeon E5 v4 / X99 + MR0 + scrambling + JEDEC minimum checks), AMD Zen DDR4/DDR5/LPDDR (`umc-reader` / `ryzen_smu`), and CoreFreq fallback (DDR2–DDR5).
 - Stored SPD decoding (DDR1–DDR5 JEDEC, XMP 1.1–3.0, EXPO 1.0) + DRAM IC/die identification (`dram-ics.tsv`, G.Skill `042` codes, explicit confidence levels) + DIMM temps (`jc42`, `spd5118`) and DRAM rails.
 - Per-socket CPU topology, deduplicated cache geometry, `cpuinfo_cur_freq` vs. `scaling_cur_freq`, TSC-derived BCLK (Sandy–Broadwell), and real-BCLK-scaled Intel ring/uncore frequency.
@@ -138,18 +143,18 @@ Power measurement is where most monitoring utilities either break on modern Linu
 - **Broader CPU-Z / GPU-Z / HWiNFO64 parity** across `omarchy-hwinfo`, `rusty-hwinfo` (TUI + standalone `egui`/`eframe` `rusty-gui-hwinfo`), and `bloody-hwinfo` wherever Linux cleanly exposes the telemetry.
 - **Native active memory-controller timing decoders** for modern Intel client and server platforms (DDR4/DDR5, e.g., Alder/Raptor/Arrow Lake & Sapphire/Emerald/Granite Rapids) and DDR2 without requiring a CoreFreq daemon.
 - **Additional verified motherboard Super I/O & VRM profiles** (exact DMI + chip + driver match with replay or multimeter validation, preserving raw mV and scaling).
-- **Expanded DRAM IC catalog:** 24 Gbit DDR5 M-die / A-die, Micron & Samsung DDR5 dies, and additional vendor label schemes.
+- **More DRAM markings:** 24 Gbit DDR5 A-die, further Micron and Samsung revisions, and additional vendor label schemes with independently verified identifiers.
 - **Expanded enterprise server BMC support:** HPE iLO, Lenovo XCC, Cisco CIMC Redfish adapters, per-PSU efficiency/redundancy summaries, and optional multi-host/continuous BMC polling while preserving strict opt-in boundaries.
-- **Hardware power-meter & smart PSU integrations:** USB-HID smart PSUs (Corsair/Seasonic/ASUS where kernel `hwmon` or read-only HID exposes per-rail/wall watts) and bench meters (ElmorLabs PMD, Thermal Grizzly WireView / WireView Pro).
+- **Additional power meters:** More smart PSU drivers and external bench meters such as ElmorLabs PMD and Thermal Grizzly WireView.
 
 ### Current Gaps to Fill
 
 Being upfront about what is **not** solved yet:
 
-1. **True wall power, ATX rails & 12VHPWR / per-rail GPU power:** Linux software can't measure what the motherboard/GPU/PSU does not meter. Without a server BMC PSU meter, USB-HID smart PSU, or external inline meter (WireView / ElmorLabs PMD / NVIDIA PCAT / smart PDU), local software totals exclude PSU losses, fans, storage, and per-connector pin balance.
+1. **Wall and connector power:** A PSU rail can feed several devices. Neither rail watts nor CPU + GPU estimates tell you 12VHPWR pin balance, connector losses or AC wall draw. Those require a meter at the relevant point.
 2. **Effective Clock & Clock Stretching detection:** Modern Ryzen (PBO/Curve Optimizer) and Intel CPUs can report high target/instant clocks while stretching effective clocks under voltage droop. Exposing APERF/MPERF-based effective clocks cleanly without opening unrestricted `/dev/cpu/*/msr` access is a key enthusiast gap.
-3. **Boost-limit & throttle reason flags:** Per-limit indicators (`PerfCap`, `PROCHOT`, `IA/GT/Ring` clip reasons, AMD `PPT`/`TDC/EDC` limit percentages) are not yet surfaced under the unprivileged/confined model.
-4. **ECC / MCE / WHEA & PCIe AER error counters:** Essential for extreme memory/fabric stability tuning and production servers; EDAC corrected/uncorrected counts and machine-check error telemetry are not integrated yet.
+3. **Live boost-limit reasons:** Historical counters do not show the current limiting factor. GPU `PerfCap`, CPU `PROCHOT`, Intel `IA/GT/Ring` clip reasons and AMD `PPT`/`TDC`/`EDC` percentages remain gaps.
+4. **Error timelines:** EDAC and PCIe snapshots do not provide live alerts, machine-check records, timestamps for individual events or a diagnosis of which component caused an error.
 5. **Unprofiled motherboard Super I/O voltage dividers:** Linux `hwmon` does not carry wiring schematics for every retail board revision. Outside boards with explicit kernel driver labels (`asus_ec_sensors`, `gigabyte_wmi`, etc.) or a verified profile (currently MSI MS-7883), raw ADC inputs remain labeled `inN` rather than guessed.
 6. **Modern Intel desktop DDR4/DDR5 & DDR2 native active timings:** Still rely on an already-running `CoreFreq` daemon today.
 7. **Privileged SMART / NVMe drive health & wear:** Intentionally excluded from unprivileged inventory (`block` sysfs throughput and NVMe hwmon temps work, but SMART health/TBW/media errors require privileged ioctls or a dedicated confined reader).

@@ -25,6 +25,9 @@ number. Matching ignores ASCII case but does not search inside arbitrary text.
 | `04213X8810B` or `8810B` | Samsung B-die | G.Skill 042 code or its last five characters |
 | `8810C` | Samsung C-die | G.Skill label suffix |
 | `8821C` | SK hynix CJR | G.Skill label suffix |
+| `H5CGD8MGBDX021` | SK hynix 24 Gbit M-die | DDR5 chip marking |
+| `D8BNJ` | Micron 16 Gbit Rev. A | DDR5 package code |
+| `K4RAH086VB-BCQK` | Samsung 16 Gbit B-die | DDR5 chip marking |
 | `B`, `3200 CL14` or a retail kit name | Unknown | Not an exact identifier |
 
 ## Reading the confidence level
@@ -71,6 +74,12 @@ Manufacturer IDs have separate parity checks because the base CRC does not
 cover all manufacturing fields. DDR4 `moduleRevision` is separate from the
 DRAM stepping. Both are raw hexadecimal codes: `0x00` is preserved, `0xFF`
 is unspecified, and neither is translated to a die letter.
+
+## DDR5 markings
+
+- [SK hynix H5CGD8MGBDX021](https://www.tomshardware.com/pc-components/ram/corsair-vengeance-rgb-cudimm-ddr5-8400-c40-2x24gb-review) is 24 Gbit M-die. The older 16 Gbit M-die has a different density. A 24 GB DIMM alone does not identify the chip.
+- [Micron D8BNJ](https://aphnetworks.com/reviews/kingston-fury-beast-ddr5-5200-2x16gb/2) is the short package code for `MT60B2G8HB-48B:A`. Either exact marking works with `--dram-ic`.
+- [Samsung K4RAH086VB-BCQK](https://www.tomshardware.com/reviews/samsung-ddr5-4800-c40-review) is DDR5 B-die, not the DDR4 chip with the same revision letter. The `M323R2GA3BB0-CQKOD` UDIMM also needs matching Samsung manufacturer IDs, 16 Gbit density and `1Rx8` organization for a high-confidence SPD match.
 
 ## Further reading
 

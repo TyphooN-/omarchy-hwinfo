@@ -64,6 +64,22 @@ test("hardware inventory is optional, bounded and independent of live groups", (
     assert.equal(parse([{ ...section, fields: [bad] }]), null);
 });
 
+test("health counters use existing inventory kinds and do not create live samples", () => {
+  const hardware = [
+    { kind: "memory", title: "EDAC memory errors mc3", fields: [["Corrected", "0"]] },
+    { kind: "pci", title: "PCIe AER errors 0000:00:01.0", fields: [["Correctable", "5"]] },
+    { kind: "cpu", title: "CPU throttle history (max per counter)", fields: [["Core thermal events", "2 (CPU 1)"]] }
+  ];
+  const data = model.snapshot(JSON.stringify({ version: 1, truncated: false, groups: [], hardware }));
+  assert.deepEqual(plain(model.hardwareForView(data.hardware, "memory")), [hardware[0]]);
+  assert.deepEqual(plain(model.hardwareForView(data.hardware, "all")), hardware);
+  assert.deepEqual(plain(model.sampleStats(data, empty, 1)), {});
+  for (const kind of ["edac", "aer"]) {
+    const sections = [{ ...hardware[0], kind }];
+    assert.equal(model.snapshot(JSON.stringify({ version: 1, truncated: false, groups: [], hardware: sections })), null);
+  }
+});
+
 test("hardware sections follow device identity, including monitors on Graphics, without becoming sensors", () => {
   const hardware = ["system", "gpu", "cpu", "display", "memory", "gpu", "network"].map((kind, i) =>
     ({ kind, title: "Memory", fields: [["Device", String(i)]] }));

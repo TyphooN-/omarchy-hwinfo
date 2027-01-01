@@ -51,6 +51,67 @@ class Inventory(unittest.TestCase):
     def test_empty_hardware_is_omitted(self):
         self.assertNotIn("hardware", self.snapshot())
 
+    def test_edac_preserves_sparse_ids_rank_scope_and_zero(self):
+        base = "devices/system/edac/mc/mc3"
+        self.put(base, ce_count=7, ue_count=0, seconds_since_reset=96)
+        self.put(base + "/dimm5", dimm_label="Channel A", dimm_ce_count=3, dimm_ue_count=0)
+        self.put(base + "/rank9", dimm_label="aa:bb:cc:dd:ee:ff", dimm_ue_count=1)
+        self.put(base + "/dimm6", dimm_label="label only", dimm_ce_count="-1")
+        self.put(base + "x", ce_count=11)
+        self.assertEqual(self.snapshot()["hardware"], [{
+            "kind": "memory", "title": "EDAC memory errors mc3", "fields": [
+                ["Corrected", "7"], ["Uncorrected", "0"], ["Time since reset", "96 s"],
+                ["DIMM 5", "Channel A"], ["DIMM 5 corrected", "3"], ["DIMM 5 uncorrected", "0"],
+                ["Rank 9 uncorrected", "1"]]}])
+
+    def test_edac_keeps_the_last_slot_on_large_controllers(self):
+        base = "devices/system/edac/mc/mc0"
+        self.put(base, ce_count=0, ue_count=1, seconds_since_reset=4)
+        for i in range(8):
+            self.put(base + f"/dimm{i}", dimm_ce_count=0, dimm_ue_count=int(i == 7), dimm_label=f"Slot {i}")
+        data = self.snapshot()
+        self.assertFalse(data["truncated"])
+        self.assertEqual(data["hardware"][1]["fields"][-1], ["DIMM 7 uncorrected", "1"])
+
+    def test_aer_uses_message_totals_not_error_bits_and_separates_root_ports(self):
+        pci = "bus/pci/devices/"
+        self.put(pci + "0001:04:1f.2", aer_dev_correctable="Receiver Error 4\nBad TLP 3\nTOTAL_ERR_COR 5\n",
+                 aer_dev_nonfatal="TOTAL_ERR_NONFATAL 0", aer_dev_fatal="TOTAL_ERR_FATAL 1",
+                 aer_rootport_total_err_cor=8, aer_rootport_total_err_nonfatal=2)
+        self.put(pci + "0000:00:20.0", aer_dev_fatal="TOTAL_ERR_FATAL 7")
+        self.put(pci + "0000:04:01.0", aer_dev_correctable="TOTAL_ERR_COR 0", aer_rootport_total_err_cor=0)
+        self.assertEqual(self.snapshot()["hardware"], [{
+            "kind": "pci", "title": "PCIe AER errors 0001:04:1f.2", "fields": [
+                ["Correctable", "5"], ["Fatal", "1"], ["Root port correctable", "8"],
+                ["Root port non-fatal", "2"]]}])
+
+    def test_unusable_health_counters_are_not_guesses(self):
+        base = "devices/system/edac/mc/mc0"
+        mc = self.put(base, seconds_since_reset=9, ue_count="18446744073709551616")
+        (mc / "ce_count").symlink_to(mc / "seconds_since_reset")
+        pci = "bus/pci/devices/0000:00:01.0"
+        self.put(pci, aer_dev_correctable="Bad TLP 1\nTOTAL_ERR_COR 1\nTOTAL_ERR_COR 2",
+                 aer_dev_nonfatal="TOTAL_ERR_FATAL 6", aer_dev_fatal="Bad DLLP 3\nTOTAL_ERR_FATAL 2 trailing",
+                 aer_rootport_total_err_cor="-4")
+        self.put(pci + "/power", runtime_status="active")
+        self.assertNotIn("hardware", self.snapshot())
+        self.put(pci, aer_dev_fatal="TOTAL_ERR_FATAL 8")
+        self.put(pci + "/power", runtime_status="suspended")
+        self.assertNotIn("hardware", self.snapshot())
+
+    def test_throttling_reports_peaks_not_broadcast_sums(self):
+        cpu = "devices/system/cpu/"
+        for i in (2, 10):
+            self.put(cpu + f"cpu{i}/thermal_throttle", package_throttle_count=5,
+                     core_throttle_count=i, core_throttle_total_time_ms=9, package_throttle_max_time_ms=0,
+                     core_power_limit_count=-2, package_power_limit_count=4)
+        self.put(cpu + "cpu0extra/thermal_throttle", core_throttle_count=999)
+        self.assertEqual(self.snapshot()["hardware"], [{
+            "kind": "cpu", "title": "CPU throttle history (max per counter)", "fields": [
+                ["Core thermal events", "10 (CPU 10)"], ["Core thermal time", "9 ms (CPU 2)"],
+                ["Package thermal events", "5 (CPU 2)"], ["Package longest event", "0 ms (CPU 2)"],
+                ["Package power limit events", "4 (CPU 2)"]]}])
+
     def test_cpu_capabilities_and_distinct_policy_limits(self):
         self.put("../proc", **{"cpuinfo": "processor : 0\nflags : vmx hypervisor\naddress sizes : 46 bits physical, 48 bits virtual\n\nprocessor : 1\nflags : svm\n"})
         self.put("devices/system/cpu/intel_pstate", **{"no_turbo": "0"})

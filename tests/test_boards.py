@@ -99,7 +99,8 @@ class Boards(unittest.TestCase):
                      in1_label="DRAM VDD")
         groups = self.read()
         self.assertCountEqual([(g["kind"], g["label"], len(g["sensors"])) for g in groups],
-                              [("other", chip, 2) for chip in chips] + [("board", "ASUS ROG", 1)])
+                              [("other", chip, 2) for chip in chips if chip != "corsairpsu"] +
+                              [("supply", "Corsair PSU", 2), ("board", "ASUS ROG", 1)])
         self.assertEqual(groups[0]["id"], "board:identity")
         self.assertIsNone(groups[0]["sensors"][0]["value"])
 
