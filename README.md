@@ -1,6 +1,10 @@
-# Omarchy Hardware Sensors
+# ![Omarchy HWInfo](docs/assets/omarchy-hwinfo.svg)
 
-`typhoon.hwinfo` is an Omarchy bar plugin inspired by HWiNFO64’s Sensors window. Click the chip icon, or run `omarchy-shell shell summon typhoon.hwinfo`.
+Hardware Sensors (`typhoon.hwinfo`) is an Omarchy bar plugin inspired by HWiNFO64’s Sensors window. Click the chip icon or run `omarchy-shell shell summon typhoon.hwinfo`.
+
+[Install](#install) · [Headless readers](#headless-readers) · [Hardware coverage](#hardware-coverage-and-missing-readings)
+
+[![The Hardware Sensors panel on Electrical, with current, minimum, maximum and average readings for CPU power, voltages and clocks](docs/assets/panel.png)](docs/assets/panel.png)
 
 | View | Key | Shows |
 | --- | --- | --- |
