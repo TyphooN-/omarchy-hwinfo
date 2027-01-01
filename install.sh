@@ -184,6 +184,10 @@ if $changed; then
 fi
 for name in "${widget[@]}"; do cmp -s -- "$root/$name" "$target/$name" || fail "installed $name differs from source"; done
 
+widget_enabled() {
+  omarchy plugin list --json | jq -e --arg id "$id" 'any(.[]; .id==$id and .enabled==true)' >/dev/null
+}
+
 if $register; then
   omarchy-shell shell rescanPlugins >/dev/null || fail 'could not scan plugins; rerun the installer to finish widget registration'
   discovered=false
@@ -195,13 +199,13 @@ if $register; then
     sleep 0.1
   done
   $discovered || fail "widget copied but not discovered: $target; rerun the installer to finish registration"
-  widget_enabled() {
-    omarchy plugin list --json | jq -e --arg id "$id" 'any(.[]; .id==$id and .enabled==true)' >/dev/null
-  }
   if ! widget_enabled; then
     omarchy plugin enable "$id" --section right || fail 'widget enable failed; rerun the installer to finish registration'
     widget_enabled || fail 'widget was not enabled in the bar; rerun the installer to finish registration'
   fi
   rm -- "$target/$pending_marker"
+elif ! widget_enabled; then
+  # A layout reset and an intentional disable both remove the bar entry.
+  printf 'Omarchy did not list Hardware Sensors on the bar. To show it, run: omarchy plugin enable %s\n' "$id" >&2
 fi
 printf 'Installed %s %s: %s\n' "$id" "$version" "$target"

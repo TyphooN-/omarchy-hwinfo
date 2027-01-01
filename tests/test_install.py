@@ -126,11 +126,23 @@ class InstallTest(unittest.TestCase):
         result = self.run_installer("--widget-only")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.check_widget()
-        self.assertEqual(self.run_installer("--widget-only").returncode, 0)
+        repeat = self.run_installer("--widget-only")
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertNotIn("omarchy plugin enable", repeat.stderr)
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls.count("omarchy plugin enable typhoon.hwinfo --section right"), 1)
         self.assertNotIn("omarchy restart shell", calls)
         self.assertNotIn("unexpected sudo", calls)
+
+    def test_reinstall_reports_missing_bar_entry_without_reenabling(self):
+        self.assertEqual(self.run_installer("--widget-only").returncode, 0)
+        enabled = self.home / "widget-enabled"
+        enabled.unlink()
+        result = self.run_installer("--widget-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("omarchy plugin enable typhoon.hwinfo", result.stderr)
+        self.assertFalse(enabled.exists())
+        self.assertNotIn("omarchy restart shell", self.log.read_text())
 
     def test_upgrade_preserves_previous_copy_and_keeps_bar_placement(self):
         self.plugin.mkdir(parents=True)
@@ -146,6 +158,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(json.loads(matches[0].with_name("manifest.json").read_text()), original)
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls.count("omarchy restart shell"), 1)
+        self.assertIn("omarchy plugin enable typhoon.hwinfo", result.stderr)
         self.assertFalse(any("plugin enable" in call or "sudo" in call for call in calls))
 
     def test_fresh_install_resumes_registration_after_enable_failure(self):

@@ -61,6 +61,7 @@ The default install builds a local Arch package and asks for administrator autho
 
 - **No administrator access:** `bash install.sh --widget-only` does not install or change the system readers or timers. Direct Linux readings still work. Omarchy's generic Git plugin installer also installs only the widget.
 - **Update:** Pull the updated source in this checkout and rerun `bash install.sh`. An existing widget keeps its bar placement and enabled/disabled setting. The installer prints a backup path and restarts Omarchy's shell to load changed widget files; open applications are not restarted. Rerun the installer if first-time widget registration was interrupted.
+- **Missing from the bar after an update or layout reset?** Run `omarchy plugin enable typhoon.hwinfo` as your desktop user. This restores the chip icon without reinstalling the system readers or restarting the shell.
 - **Stop both timers:** `sudo systemctl disable --now omarchy-hwinfo-rapl.timer omarchy-hwinfo-memory.timer`. New reads reject power and clock samples older than eight seconds and timing samples older than 150 seconds. Direct and on-demand readings still work. To remove the companion package too, run `sudo pacman -R omarchy-hwinfo-rapl`. To hide the widget without deleting it, run `omarchy plugin disable typhoon.hwinfo`.
 
 See [CPU package power](docs/cpu-package-power.md) for the sampler's permission model and verification limits.
