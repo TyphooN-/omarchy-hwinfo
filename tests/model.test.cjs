@@ -155,6 +155,34 @@ test("BMC frames stay outside local devices, preserve units and count a remote s
   assert.equal(parse(), null);
 });
 
+test("Electrical includes calculated BMC efficiency, not fan or local percentages", () => {
+  const raw = data(87.5, { id: "efficiency.A", label: "PS 1 efficiency (calc)", kind: "percent",
+                          method: "bmc", sampleMs: 101, source: "Redfish / efficiency.A" });
+  const g = raw.groups[0];
+  g.kind = "bmc";
+  const psu = g.sensors[0];
+  g.sensors.push({ ...psu, id: "fan.B", label: "Fan", value: 40 });
+  raw.groups.push({ ...g, kind: "board", id: "local", sensors: [
+    { ...psu, method: "reading", source: "hwmon", sampleMs: undefined }
+  ] });
+  const frame = model.snapshot(JSON.stringify(raw));
+  assert.ok(frame);
+  const stats = model.sampleStats(frame, model.sampleStats(frame, empty, 1), 2);
+  const rows = view => model.table(frame, stats, empty, view, false);
+  assert.equal(rows("all").length, 5);
+  assert.equal(rows("all")[1].places, 1);
+  assert.equal(rows("all")[2].places, 0);
+  assert.equal(rows("all")[4].places, 0);
+  const electrical = rows("electrical");
+  assert.equal(electrical.length, 2);
+  assert.equal(electrical[0].count, 1);
+  assert.equal(electrical[1].title, psu.label);
+  assert.equal(electrical[1].reading, 87.5);
+  assert.equal(electrical[1].unit, "%");
+  assert.equal(stats[model.key(g, psu)].count, 1);
+  assert.equal(rows("temperature").length, 0);
+});
+
 test("missing power and inventory have source-specific explanations", () => {
   const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json"), "utf8"));
   for (const [status, source, method, key] of [

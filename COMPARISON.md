@@ -118,7 +118,8 @@ These readings cover different parts of the system. Several can include the same
   3. **Fallback `~` CPU Package + GPU Estimate** — shown only when neither PSys nor an ACPI meter is present and both CPU package and GPU readings are complete. Marked `~` to make clear that fans, drives, chipset, VRM losses, and PSU conversion efficiency are excluded (and integrated GPU + package telemetry can overlap).
 - **Dell iDRAC & Supermicro BMC Server Power (`hwinfo-bmc`):**
   - Strictly opt-in one-shot sampling run as the unprivileged user (never auto-probes the network, never puts passwords in CLI args, enforces `0600` regular credential files, enforces verified HTTPS TLS on Redfish and LAN+ cipher suite 17 with no IPMI 1.5 downgrade).
-  - Keeps **PSU AC Input Power**, **PSU DC Output Power**, and **Line Input Voltage** separate so server operators can see real wall-side draw and conversion efficiency without contaminating local RAPL/GPU math.
+  - Keeps **PSU AC Input Power**, **PSU DC Output Power**, and **Line Input Voltage** separate from local CPU/GPU totals.
+  - **Per-PSU efficiency (calc)** appears in Electrical when the updated Redfish sampler reports paired watts for one supply. For example, 175 W DC output from 200 W AC input gives **87.5%**. Missing or invalid pairs, zero input and output above input yield no percentage. The sampler never substitutes a rated capacity or efficiency.
   - Works on **headless Arch servers** via `bash install.sh --readers-only` (or `--sampler-only`) alongside `rusty-hwinfo` / `bloody-hwinfo` over SSH.
 
 ---
@@ -144,7 +145,7 @@ These readings cover different parts of the system. Several can include the same
 - **Native active memory-controller timing decoders** for modern Intel client and server platforms (DDR4/DDR5, e.g., Alder/Raptor/Arrow Lake & Sapphire/Emerald/Granite Rapids) and DDR2 without requiring a CoreFreq daemon.
 - **Additional verified motherboard Super I/O & VRM profiles** (exact DMI + chip + driver match with replay or multimeter validation, preserving raw mV and scaling).
 - **More DRAM markings:** 24 Gbit DDR5 A-die, further Micron and Samsung revisions, and additional vendor label schemes with independently verified identifiers.
-- **Expanded enterprise server BMC support:** HPE iLO, Lenovo XCC, Cisco CIMC Redfish adapters, per-PSU efficiency/redundancy summaries, and optional multi-host/continuous BMC polling while preserving strict opt-in boundaries.
+- **Expanded enterprise server BMC support:** HPE iLO, Lenovo XCC, Cisco CIMC Redfish adapters, PSU redundancy summaries, and optional multi-host/continuous BMC polling while preserving strict opt-in boundaries.
 - **Additional power meters:** More smart PSU drivers and external bench meters such as ElmorLabs PMD and Thermal Grizzly WireView.
 
 ### Current Gaps to Fill

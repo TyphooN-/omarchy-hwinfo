@@ -44,6 +44,22 @@ class ManagementController(unittest.TestCase):
         self.write(sensors=[])
         self.assertEqual(self.groups()[0]["sensors"][0]["status"], "unavailable")
 
+    def test_psu_efficiency_is_a_published_sample_not_a_local_power_total(self):
+        watts = [{"id": "input.A", "label": "PS 1 input", "kind": "power", "value": 200},
+                 {"id": "output.A", "label": "PS 1 output", "kind": "power", "value": 175}]
+        self.write(sensors=watts)
+        self.assertEqual([r["id"] for r in self.groups()[0]["sensors"]], ["input.A", "output.A"])
+        for value, status in [(87.5, ""), (0, ""), (None, "unavailable")]:
+            self.write(sensors=watts + [{"id": "efficiency.A", "label": "PS 1 efficiency (calc)",
+                                         "kind": "percent", "value": value}])
+            group, = self.groups()
+            self.assertEqual(group["kind"], "bmc")
+            self.assertEqual([(r["id"], r["value"]) for r in group["sensors"]],
+                             [("input.A", 200), ("output.A", 175), ("efficiency.A", value)])
+            row = group["sensors"][-1]
+            self.assertEqual((row["method"], row["source"], row["sampleMs"], row["status"]),
+                             ("bmc", "Redfish / efficiency.A", 180_000, status))
+
     def test_bmc_fails_closed_on_untrusted_stale_and_ambiguous_frames(self):
         self.write(sampled_ms=80_000)
         self.assertTrue(self.groups())

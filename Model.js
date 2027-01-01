@@ -546,6 +546,10 @@ function statusKey(status, source, method, unit) {
   return method === "sum" ? "incomplete_gpu" : status
 }
 
+function isPsuEfficiency(row) {
+  return row.kind === "percent" && row.method === "bmc" && row.id.startsWith("efficiency.")
+}
+
 function table(data, stats, collapsed, view, stale) {
   var rows = []
   if (!data) return rows
@@ -565,7 +569,7 @@ function table(data, stats, collapsed, view, stale) {
     }
     var sensors = group.sensors.filter(function(row) {
       if (view === "temperature") return row.kind === "temperature"
-      if (view === "electrical") return electrical.indexOf(row.kind) >= 0
+      if (view === "electrical") return electrical.indexOf(row.kind) >= 0 || isPsuEfficiency(row)
       return paired[row.coreTempId] !== row
     })
     if (!sensors.length) return
@@ -583,7 +587,7 @@ function table(data, stats, collapsed, view, stale) {
       var frequency = paired[row.id]
       rows.push({ rowId: id, groupId: group.id, isGroup: false, folded: false, title: row.label,
         detail: row.source, count: 0, unit: units[row.kind],
-        places: row.method === "bus_clock" ? 2 : decimals[row.kind],
+        places: row.method === "bus_clock" ? 2 : isPsuEfficiency(row) ? 1 : decimals[row.kind],
         method: row.method,
         status: row.status, hasCurrent: !stale && row.value !== null, hasStats: Boolean(stat),
         hasPairedClock: Boolean(frequency), pairedMHz: frequency && !stale && frequency.value !== null ? frequency.value : -1,
